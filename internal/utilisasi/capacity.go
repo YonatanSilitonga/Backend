@@ -29,10 +29,16 @@ func normalizeJenis(s string) string {
 	return strings.ToUpper(strings.TrimSpace(s))
 }
 
-// ruleFor mengembalikan aturan kapasitas + metrik + min/max efektif.
-// Nilai kapasitas dari DB (jika > 0) menjadi batas atas; jika kosong,
-// fallback ke tabel tipe.
+// ruleFor mengembalikan aturan kapasitas + metrik + min/max efektif dengan
+// nilai min/max dari tabel tipe (tanpa override).
 func ruleFor(jenis string, kapasitasKoli, kapasitasKg int) (capacityRule, Metric, int, int) {
+	return ruleForWithMin(jenis, kapasitasKoli, kapasitasKg, 0, 0)
+}
+
+// ruleForWithMin mengembalikan aturan kapasitas + metrik + min/max efektif.
+// Nilai kapasitas dari DB (jika > 0) menjadi batas atas; min dari DB (jika > 0)
+// menjadi batas bawah. Nilai kosong fallback ke tabel tipe.
+func ruleForWithMin(jenis string, kapasitasKoli, kapasitasKg, kapasitasMinKoli, kapasitasMinKg int) (capacityRule, Metric, int, int) {
 	rule, ok := capacityRules[normalizeJenis(jenis)]
 	if !ok {
 		switch {
@@ -64,6 +70,9 @@ func ruleFor(jenis string, kapasitasKoli, kapasitasKg int) (capacityRule, Metric
 			return rule, MetricAWB, 0, 0
 		}
 		min := rule.MinAWB
+		if kapasitasMinKg > 0 {
+			min = kapasitasMinKg
+		}
 		if min > maxAWB {
 			min = maxAWB
 		}
@@ -74,19 +83,22 @@ func ruleFor(jenis string, kapasitasKoli, kapasitasKg int) (capacityRule, Metric
 		return rule, MetricKoli, 0, 0
 	}
 	min := rule.MinKoli
+	if kapasitasMinKoli > 0 {
+		min = kapasitasMinKoli
+	}
 	if min > maxKoli {
 		min = maxKoli
 	}
 	return rule, MetricKoli, min, maxKoli
 }
 
-// statusFor menentukan status dari persentase terhadap batas atas.
-// Under jika < 50% dari rasio min/max, Over jika > 100%.
+// statusFor menentukan status dari persentase terhadap rentang min/max.
+// Under jika < min/max, Over jika > 100%, Optimal di antaranya.
 func statusFor(pct float64, min, max int) Status {
 	if max <= 0 {
 		return StatusNoData
 	}
-	under := 50.0 * float64(min) / float64(max)
+	under := float64(min) / float64(max) * 100
 	switch {
 	case pct < under:
 		return StatusUnder

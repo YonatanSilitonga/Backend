@@ -14,7 +14,7 @@ func TestBuildEffectivenessMixedMetrics(t *testing.T) {
 		},
 		{
 			Meta:    vehicleMeta{ID: 2, Plat: "B 2 TRAGA", Jenis: "TRAGA", Metric: MetricAWB, Min: 3000, Max: 3000},
-			Load:    1500,
+			Load:    3000,
 			HasData: true,
 		},
 		{
@@ -32,7 +32,7 @@ func TestBuildEffectivenessMixedMetrics(t *testing.T) {
 	if got.OverallPct == nil {
 		t.Fatal("overall pct nil")
 	}
-	wantOverall := (39.0 + 50.0 + 120.0) / 3.0
+	wantOverall := (39.0 + 100.0 + 120.0) / 3.0
 	if math.Abs(*got.OverallPct-wantOverall) > 0.001 {
 		t.Fatalf("overall pct = %.4f, want %.4f", *got.OverallPct, wantOverall)
 	}
@@ -61,7 +61,7 @@ func TestBuildEffectivenessMixedMetrics(t *testing.T) {
 func TestBuildEffectivenessAggregatesVehicleRits(t *testing.T) {
 	meta := vehicleMeta{ID: 1, Plat: "B 1 CDDL", Jenis: "CDDL", Metric: MetricKoli, Min: 80, Max: 100}
 	trips := []effectivenessTrip{
-		{Meta: meta, Load: 40, HasData: true},
+		{Meta: meta, Load: 80, HasData: true},
 		{Meta: meta, Load: 80, HasData: true},
 		{
 			Meta:    vehicleMeta{ID: 2, Plat: "B 2 CDDL", Jenis: "CDDL", Metric: MetricKoli, Min: 80, Max: 100},
@@ -79,11 +79,11 @@ func TestBuildEffectivenessAggregatesVehicleRits(t *testing.T) {
 		t.Fatalf("vehicle order = %+v", got.Vehicles)
 	}
 	aggregated := got.Vehicles[1]
-	if aggregated.Trips != 2 || aggregated.TripsWithData != 2 || aggregated.Load != 120 {
+	if aggregated.Trips != 2 || aggregated.TripsWithData != 2 || aggregated.Load != 160 {
 		t.Fatalf("aggregated vehicle = %+v", aggregated)
 	}
-	if aggregated.Pct == nil || math.Abs(*aggregated.Pct-60) > 0.001 {
-		t.Fatalf("aggregated pct = %v, want 60", aggregated.Pct)
+	if aggregated.Pct == nil || math.Abs(*aggregated.Pct-80) > 0.001 {
+		t.Fatalf("aggregated pct = %v, want 80", aggregated.Pct)
 	}
 	if aggregated.Status != StatusOptimal {
 		t.Fatalf("aggregated status = %s, want optimal", aggregated.Status)
@@ -91,8 +91,8 @@ func TestBuildEffectivenessAggregatesVehicleRits(t *testing.T) {
 	if got.StatusCount[StatusUnder] != 1 || got.StatusCount[StatusOptimal] != 1 {
 		t.Fatalf("status count = %+v", got.StatusCount)
 	}
-	if got.OverallPct == nil || math.Abs(*got.OverallPct-45) > 0.001 {
-		t.Fatalf("overall pct = %v, want 45", got.OverallPct)
+	if got.OverallPct == nil || math.Abs(*got.OverallPct-55) > 0.001 {
+		t.Fatalf("overall pct = %v, want 55", got.OverallPct)
 	}
 }
 

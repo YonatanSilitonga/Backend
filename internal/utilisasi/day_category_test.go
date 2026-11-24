@@ -98,12 +98,12 @@ func TestStatusFor(t *testing.T) {
 		max  int
 		want Status
 	}{
-		{39, 80, 100, StatusUnder},
-		{40, 80, 100, StatusOptimal},
+		{79, 80, 100, StatusUnder},
+		{80, 80, 100, StatusOptimal},
 		{100, 80, 100, StatusOptimal},
 		{101, 80, 100, StatusOver},
-		{39, 1200, 1500, StatusUnder},
-		{40, 1200, 1500, StatusOptimal},
+		{79, 1200, 1500, StatusUnder},
+		{80, 1200, 1500, StatusOptimal},
 		{101, 1200, 1500, StatusOver},
 	}
 	for _, tc := range cases {
@@ -136,6 +136,33 @@ func TestRuleFor(t *testing.T) {
 		if metric != tc.wantMet || min != tc.wantMin || max != tc.wantMax {
 			t.Errorf("ruleFor(%s,%d,%d) = (%s,%d,%d), want (%s,%d,%d)",
 				tc.jenis, tc.koli, tc.kg, metric, min, max, tc.wantMet, tc.wantMin, tc.wantMax)
+		}
+	}
+}
+
+func TestRuleForWithMin(t *testing.T) {
+	cases := []struct {
+		jenis   string
+		koli    int
+		kg      int
+		minKoli int
+		minKg   int
+		wantMet Metric
+		wantMin int
+		wantMax int
+	}{
+		{"CDDL", 0, 0, 85, 0, MetricKoli, 85, 100},
+		{"CDDL", 0, 0, 0, 0, MetricKoli, 80, 100},
+		{"CDDL", 90, 0, 95, 0, MetricKoli, 90, 90},
+		{"BV", 0, 0, 0, 1000, MetricAWB, 1000, 1500},
+		{"TRAGA", 0, 3200, 0, 3100, MetricAWB, 3100, 3200},
+		{"UNKNOWN", 50, 0, 20, 0, MetricKoli, 20, 50},
+	}
+	for _, tc := range cases {
+		_, metric, min, max := ruleForWithMin(tc.jenis, tc.koli, tc.kg, tc.minKoli, tc.minKg)
+		if metric != tc.wantMet || min != tc.wantMin || max != tc.wantMax {
+			t.Errorf("ruleForWithMin(%s,%d,%d,%d,%d) = (%s,%d,%d), want (%s,%d,%d)",
+				tc.jenis, tc.koli, tc.kg, tc.minKoli, tc.minKg, metric, min, max, tc.wantMet, tc.wantMin, tc.wantMax)
 		}
 	}
 }

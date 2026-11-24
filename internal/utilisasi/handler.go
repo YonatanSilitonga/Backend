@@ -2,8 +2,10 @@ package utilisasi
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +29,8 @@ func (h *Handler) RegisterRoutes(g *echo.Group, authMW, readMW, writeMW echo.Mid
 	ug := g.Group("/utilisasi-muatan", authMW, readMW)
 	ug.GET("", h.GetData)
 	ug.GET("/summary", h.GetEffectiveness)
+	ug.GET("/vehicles", h.GetVehicleCapacities)
+	ug.PUT("/vehicles/:id/capacity", h.UpdateVehicleCapacity, writeMW)
 
 	dg := g.Group("/day-categories", authMW, writeMW)
 	dg.GET("", h.ListDayCategories)
@@ -99,6 +103,56 @@ func (h *Handler) GetEffectiveness(c echo.Context) error {
 		return response.Error(c, http.StatusInternalServerError, "gagal mengambil ringkasan efektivitas armada")
 	}
 	return response.OK(c, data)
+}
+
+func (h *Handler) GetVehicleCapacities(c echo.Context) error {
+	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+	defer cancel()
+
+	items, err := h.repo.ListVehicleCapacities(ctx)
+	if err != nil {
+		log.Printf("[UTILISASI] gagal mengambil kapasitas kendaraan: %v", err)
+		return response.Error(c, http.StatusInternalServerError, "gagal mengambil kapasitas kendaraan")
+	}
+	return response.OK(c, items)
+}
+
+type vehicleCapacityRequest struct {
+	Min int64 `json:"min"`
+	Max int64 `json:"max"`
+}
+
+func (h *Handler) UpdateVehicleCapacity(c echo.Context) error {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		return response.Error(c, http.StatusBadRequest, "id kendaraan tidak valid")
+	}
+
+	var req vehicleCapacityRequest
+	if err := c.Bind(&req); err != nil {
+		return response.Error(c, http.StatusBadRequest, "body tidak valid")
+	}
+	if req.Min <= 0 || req.Max <= 0 {
+		return response.Error(c, http.StatusBadRequest, "kapasitas minimum dan maksimum harus lebih dari 0")
+	}
+	if req.Min > req.Max {
+		return response.Error(c, http.StatusBadRequest, "kapasitas minimum tidak boleh lebih besar dari maksimum")
+	}
+
+	userID, _ := c.Get(appMiddleware.CtxUserID).(int64)
+
+	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+	defer cancel()
+
+	item, err := h.repo.UpdateVehicleCapacity(ctx, id, req.Min, req.Max, userID)
+	if err != nil {
+		if errors.Is(err, ErrVehicleNotFound) {
+			return response.Error(c, http.StatusNotFound, "kendaraan tidak ditemukan")
+		}
+		log.Printf("[UTILISASI] gagal menyimpan kapasitas kendaraan: %v", err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menyimpan kapasitas kendaraan")
+	}
+	return response.OK(c, item)
 }
 
 func (h *Handler) ListDayCategories(c echo.Context) error {

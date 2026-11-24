@@ -2,12 +2,16 @@ package utilisasi
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var ErrVehicleNotFound = errors.New("kendaraan tidak ditemukan")
 
 type Repository struct {
 	db *pgxpool.Pool
@@ -24,12 +28,14 @@ type Override struct {
 }
 
 type vehicleRow struct {
-	IDKendaraan    int64
-	PlatNomor      string
-	JenisKendaraan string
-	KapasitasKoli  int
-	KapasitasKg    int
-	Status         string
+	IDKendaraan      int64
+	PlatNomor        string
+	JenisKendaraan   string
+	KapasitasKoli    int
+	KapasitasKg      int
+	KapasitasMinKoli int
+	KapasitasMinKg   int
+	Status           string
 }
 
 type tripRow struct {
@@ -42,6 +48,8 @@ type tripRow struct {
 	NamaDriver        string
 	KapasitasKoli     int
 	KapasitasKg       int
+	KapasitasMinKoli  int
+	KapasitasMinKg    int
 	EventKoli         int
 	EventKoliJKT      int
 	EventKoliSEG      int
@@ -111,6 +119,7 @@ func (r *Repository) ListVehicles(ctx context.Context) ([]vehicleRow, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT id_kendaraan, plat_nomor, COALESCE(jenis_kendaraan,''),
 		       COALESCE(kapasitas_koli,0), COALESCE(kapasitas_kg,0),
+		       COALESCE(kapasitas_min_koli,0), COALESCE(kapasitas_min_kg,0),
 		       COALESCE(status_kendaraan,'aktif')
 		FROM kendaraan
 		ORDER BY plat_nomor`)
@@ -123,12 +132,88 @@ func (r *Repository) ListVehicles(ctx context.Context) ([]vehicleRow, error) {
 	for rows.Next() {
 		var v vehicleRow
 		if err := rows.Scan(&v.IDKendaraan, &v.PlatNomor, &v.JenisKendaraan,
-			&v.KapasitasKoli, &v.KapasitasKg, &v.Status); err != nil {
+			&v.KapasitasKoli, &v.KapasitasKg, &v.KapasitasMinKoli, &v.KapasitasMinKg,
+			&v.Status); err != nil {
 			return nil, err
 		}
 		items = append(items, v)
 	}
 	return items, rows.Err()
+}
+
+func (r *Repository) ListVehicleCapacities(ctx context.Context) ([]VehicleCapacityInfo, error) {
+	vehicles, err := r.ListVehicles(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	items := make([]VehicleCapacityInfo, 0, len(vehicles))
+	for _, v := range vehicles {
+		if !strings.EqualFold(strings.TrimSpace(v.Status), "aktif") {
+			continue
+		}
+		_, metric, min, max := ruleForWithMin(v.JenisKendaraan, v.KapasitasKoli, v.KapasitasKg, v.KapasitasMinKoli, v.KapasitasMinKg)
+		items = append(items, VehicleCapacityInfo{
+			IDKendaraan:     v.IDKendaraan,
+			PlatNomor:       v.PlatNomor,
+			JenisKendaraan:  normalizeJenis(v.JenisKendaraan),
+			Metric:          metric,
+			CapacityMin:     min,
+			CapacityMax:     max,
+			StatusKendaraan: v.Status,
+		})
+	}
+	return items, nil
+}
+
+func (r *Repository) UpdateVehicleCapacity(ctx context.Context, id, min, max int64, userID int64) (VehicleCapacityInfo, error) {
+	var v vehicleRow
+	err := r.db.QueryRow(ctx, `
+		SELECT id_kendaraan, plat_nomor, COALESCE(jenis_kendaraan,''),
+		       COALESCE(kapasitas_koli,0), COALESCE(kapasitas_kg,0),
+		       COALESCE(kapasitas_min_koli,0), COALESCE(kapasitas_min_kg,0),
+		       COALESCE(status_kendaraan,'aktif')
+		FROM kendaraan
+		WHERE id_kendaraan=$1`, id).Scan(
+		&v.IDKendaraan, &v.PlatNomor, &v.JenisKendaraan,
+		&v.KapasitasKoli, &v.KapasitasKg, &v.KapasitasMinKoli, &v.KapasitasMinKg,
+		&v.Status,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return VehicleCapacityInfo{}, ErrVehicleNotFound
+		}
+		return VehicleCapacityInfo{}, err
+	}
+
+	_, metric, _, _ := ruleForWithMin(v.JenisKendaraan, v.KapasitasKoli, v.KapasitasKg, v.KapasitasMinKoli, v.KapasitasMinKg)
+	if metric == MetricAWB {
+		v.KapasitasMinKg = int(min)
+		v.KapasitasKg = int(max)
+		_, err = r.db.Exec(ctx, `
+			UPDATE kendaraan SET kapasitas_min_kg=$1, kapasitas_kg=$2, updated_at=NOW(), updated_by=$3
+			WHERE id_kendaraan=$4`, min, max, userID, id)
+	} else {
+		v.KapasitasMinKoli = int(min)
+		v.KapasitasKoli = int(max)
+		_, err = r.db.Exec(ctx, `
+			UPDATE kendaraan SET kapasitas_min_koli=$1, kapasitas_koli=$2, updated_at=NOW(), updated_by=$3
+			WHERE id_kendaraan=$4`, min, max, userID, id)
+	}
+	if err != nil {
+		return VehicleCapacityInfo{}, err
+	}
+
+	_, metric, resolvedMin, resolvedMax := ruleForWithMin(v.JenisKendaraan, v.KapasitasKoli, v.KapasitasKg, v.KapasitasMinKoli, v.KapasitasMinKg)
+	return VehicleCapacityInfo{
+		IDKendaraan:     v.IDKendaraan,
+		PlatNomor:       v.PlatNomor,
+		JenisKendaraan:  normalizeJenis(v.JenisKendaraan),
+		Metric:          metric,
+		CapacityMin:     resolvedMin,
+		CapacityMax:     resolvedMax,
+		StatusKendaraan: v.Status,
+	}, nil
 }
 
 func (r *Repository) ListTrips(ctx context.Context, start, end time.Time) ([]tripRow, error) {
@@ -137,6 +222,7 @@ func (r *Repository) ListTrips(ctx context.Context, start, end time.Time) ([]tri
 		       r.id_kendaraan, COALESCE(k.plat_nomor,''), COALESCE(k.jenis_kendaraan,''),
 		       COALESCE(d.nama_driver,''),
 		       COALESCE(k.kapasitas_koli,0), COALESCE(k.kapasitas_kg,0),
+		       COALESCE(k.kapasitas_min_koli,0), COALESCE(k.kapasitas_min_kg,0),
 		       COALESCE(ev.koli,0), COALESCE(ev.koli_jkt,0), COALESCE(ev.koli_seg,0) + COALESCE(ev.koli_btn,0),
 		       COALESCE(kp.koli,0), COALESCE(kp.koli_jkt,0), COALESCE(kp.koli_seg,0) + COALESCE(kp.koli_btn,0),
 		       COALESCE(kp.awb,0),
@@ -201,6 +287,7 @@ func (r *Repository) ListTrips(ctx context.Context, start, end time.Time) ([]tri
 		if err := rows.Scan(&t.IDRitase, &t.Tanggal, &t.RitaseKe,
 			&t.IDKendaraan, &t.PlatNomor, &t.JenisKendaraan,
 			&t.NamaDriver, &t.KapasitasKoli, &t.KapasitasKg,
+			&t.KapasitasMinKoli, &t.KapasitasMinKg,
 			&t.EventKoli, &t.EventKoliJKT, &t.EventKoliSEG,
 			&t.KonfirmasiKoli, &t.KonfirmasiKoliJKT, &t.KonfirmasiKoliSEG, &t.KonfirmasiAWB,
 			&t.RitaseKoli, &t.RitaseAWB, &t.GatewayAkhir); err != nil {
@@ -292,7 +379,7 @@ func (r *Repository) GetData(ctx context.Context, start, end time.Time) (*Respon
 
 	vehicleByID := make(map[int64]*vehicleMeta, len(vehicles))
 	for _, v := range vehicles {
-		rule, metric, min, max := ruleFor(v.JenisKendaraan, v.KapasitasKoli, v.KapasitasKg)
+		rule, metric, min, max := ruleForWithMin(v.JenisKendaraan, v.KapasitasKoli, v.KapasitasKg, v.KapasitasMinKoli, v.KapasitasMinKg)
 		vehicleByID[v.IDKendaraan] = &vehicleMeta{
 			ID:     v.IDKendaraan,
 			Plat:   v.PlatNomor,
@@ -318,7 +405,7 @@ func (r *Repository) GetData(ctx context.Context, start, end time.Time) (*Respon
 
 		meta := vehicleByID[t.IDKendaraan]
 		if meta == nil {
-			rule, metric, min, max := ruleFor(t.JenisKendaraan, t.KapasitasKoli, t.KapasitasKg)
+			rule, metric, min, max := ruleForWithMin(t.JenisKendaraan, t.KapasitasKoli, t.KapasitasKg, t.KapasitasMinKoli, t.KapasitasMinKg)
 			meta = &vehicleMeta{
 				ID:     t.IDKendaraan,
 				Plat:   t.PlatNomor,
@@ -659,7 +746,7 @@ func (r *Repository) GetEffectiveness(ctx context.Context, start, end time.Time)
 
 	vehicleByID := make(map[int64]*vehicleMeta, len(vehicles))
 	for _, v := range vehicles {
-		rule, metric, min, max := ruleFor(v.JenisKendaraan, v.KapasitasKoli, v.KapasitasKg)
+		rule, metric, min, max := ruleForWithMin(v.JenisKendaraan, v.KapasitasKoli, v.KapasitasKg, v.KapasitasMinKoli, v.KapasitasMinKg)
 		vehicleByID[v.IDKendaraan] = &vehicleMeta{
 			ID:     v.IDKendaraan,
 			Plat:   v.PlatNomor,
@@ -677,7 +764,7 @@ func (r *Repository) GetEffectiveness(ctx context.Context, start, end time.Time)
 	for _, t := range trips {
 		meta := vehicleByID[t.IDKendaraan]
 		if meta == nil {
-			rule, metric, min, max := ruleFor(t.JenisKendaraan, t.KapasitasKoli, t.KapasitasKg)
+			rule, metric, min, max := ruleForWithMin(t.JenisKendaraan, t.KapasitasKoli, t.KapasitasKg, t.KapasitasMinKoli, t.KapasitasMinKg)
 			meta = &vehicleMeta{
 				ID:     t.IDKendaraan,
 				Plat:   t.PlatNomor,

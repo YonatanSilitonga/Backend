@@ -113,6 +113,16 @@ type CapacityInfo struct {
 	AWBMax int    `json:"awb_max,omitempty"`
 }
 
+type VehicleCapacityInfo struct {
+	IDKendaraan     int64  `json:"id_kendaraan"`
+	PlatNomor       string `json:"plat_nomor"`
+	JenisKendaraan  string `json:"jenis_kendaraan"`
+	Metric          Metric `json:"metric"`
+	CapacityMin     int    `json:"capacity_min"`
+	CapacityMax     int    `json:"capacity_max"`
+	StatusKendaraan string `json:"status_kendaraan"`
+}
+
 type Calibration struct {
 	Jenis  string `json:"jenis"`
 	Metric Metric `json:"metric"`
