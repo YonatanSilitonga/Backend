@@ -137,15 +137,21 @@ func (h *APIHandler) GetActiveRitase(c echo.Context) error {
 	log.Printf("--------------------------------------------------")
 
 	if len(candidates) == 0 {
-		var countFinishedToday int
+		var remaining int
 		_ = h.DB.QueryRow(ctx, `
 			SELECT COUNT(*) FROM ritase
-			WHERE id_driver = $1 AND status = 'selesai' AND tanggal = $2
-		`, idDriver, hariIni).Scan(&countFinishedToday)
+			WHERE id_driver = $1 AND status != 'selesai'
+			  AND (
+			    status = 'berjalan'
+			    OR tanggal = $2
+			    OR tanggal IS NULL
+			    OR (tanggal = ($2::date - INTERVAL '1 day')::date AND jam_selesai < jam_mulai)
+			  )
+		`, idDriver, hariIni).Scan(&remaining)
 
 		return response.OK(c, map[string]interface{}{
 			"has_active_ritase": false,
-			"all_completed":     countFinishedToday > 0,
+			"all_completed":     remaining == 0,
 		})
 	}
 
@@ -205,15 +211,21 @@ func (h *APIHandler) GetActiveRitase(c echo.Context) error {
 	}
 
 	if picked == nil {
-		var countFinishedToday int
+		var remaining int
 		_ = h.DB.QueryRow(ctx, `
 			SELECT COUNT(*) FROM ritase
-			WHERE id_driver = $1 AND status = 'selesai' AND tanggal = $2
-		`, idDriver, hariIni).Scan(&countFinishedToday)
+			WHERE id_driver = $1 AND status != 'selesai'
+			  AND (
+			    status = 'berjalan'
+			    OR tanggal = $2
+			    OR tanggal IS NULL
+			    OR (tanggal = ($2::date - INTERVAL '1 day')::date AND jam_selesai < jam_mulai)
+			  )
+		`, idDriver, hariIni).Scan(&remaining)
 
 		return response.OK(c, map[string]interface{}{
 			"has_active_ritase": false,
-			"all_completed":     countFinishedToday > 0,
+			"all_completed":     remaining == 0,
 			"message":           "Tidak ada jadwal ritase tersisa hari ini.",
 		})
 	}
@@ -328,4 +340,4 @@ func (h *APIHandler) GetActiveRitase(c echo.Context) error {
 	}
 
 	return response.OK(c, resp)
-}
+}

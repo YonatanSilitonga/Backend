@@ -14,7 +14,6 @@ import (
 	"backend/internal/pkg/response"
 )
 
-
 func (h *APIHandler) StartFreeTrip(c echo.Context) error {
 	ctx := c.Request().Context()
 	var req struct {
@@ -111,6 +110,18 @@ func (h *APIHandler) FinishRitase(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 5*time.Second)
 	defer cancel()
 
+	var currentStatus string
+	if err := h.DB.QueryRow(ctx, `SELECT status FROM ritase WHERE id_ritase = $1`, req.IdRitase).Scan(&currentStatus); err != nil {
+		return response.Error(c, http.StatusNotFound, "ritase tidak ditemukan")
+	}
+	if currentStatus != "berjalan" {
+		var eventCount int
+		_ = h.DB.QueryRow(ctx, `SELECT COUNT(*) FROM ritase_event WHERE id_ritase = $1`, req.IdRitase).Scan(&eventCount)
+		if eventCount == 0 {
+			return response.Error(c, http.StatusBadRequest, "Ritase belum dimulai, tidak bisa diselesaikan.")
+		}
+	}
+
 	_, err := h.DB.Exec(ctx, `UPDATE ritase SET status = 'selesai', updated_at = NOW(), updated_by = (SELECT created_by FROM ritase WHERE id_ritase = $1) WHERE id_ritase = $1`, req.IdRitase)
 	if err != nil {
 		log.Printf("Failed to update ritase status: %v", err)
@@ -187,7 +198,6 @@ func (h *APIHandler) ResetTestRitase(c echo.Context) error {
 	return response.OK(c, "success")
 }
 
-
 // PostTripStatus mencatat event status perjalanan ke ritase_event dan update armada_tracking.
 // Endpoint khusus driver: POST /driver/trip-status
 type TripStatusRequest struct {
@@ -260,8 +270,16 @@ func (h *APIHandler) PostTripStatus(c echo.Context) error {
 	}
 	defer tx.Rollback(ctx)
 	var lockedID int64
-	if err = tx.QueryRow(ctx, "SELECT id_ritase FROM ritase WHERE id_ritase = $1 FOR UPDATE", idRitase).Scan(&lockedID); err != nil {
+	var currentStatus string
+	if err = tx.QueryRow(ctx, "SELECT id_ritase, status FROM ritase WHERE id_ritase = $1 FOR UPDATE", idRitase).Scan(&lockedID, &currentStatus); err != nil {
 		return response.Error(c, http.StatusBadRequest, "ritase tidak ditemukan")
+	}
+	if req.Status == "Selesai" && currentStatus != "berjalan" {
+		var eventCount int
+		_ = tx.QueryRow(ctx, `SELECT COUNT(*) FROM ritase_event WHERE id_ritase = $1`, idRitase).Scan(&eventCount)
+		if eventCount == 0 {
+			return response.Error(c, http.StatusBadRequest, "Ritase belum dimulai, tidak bisa diselesaikan.")
+		}
 	}
 	merged := false
 	if (req.Status == "Muat Barang" || req.Status == "Bongkar Barang") && req.NamaLokasi != "" {
@@ -388,4 +406,4 @@ func (h *APIHandler) PostTripStatus(c echo.Context) error {
 		"status":      req.Status,
 		"nama_lokasi": req.NamaLokasi,
 	})
-}
+}

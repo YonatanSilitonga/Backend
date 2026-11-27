@@ -2,11 +2,14 @@ package kapten
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v4"
 
 	appMiddleware "backend/internal/pkg/middleware"
@@ -366,7 +369,7 @@ func (h *Handler) PostCargoInput(c echo.Context) error {
 		       COALESCE(SUM(awb_hv_jkt + awb_hv_seg + awb_hv_btn), 0)
 		FROM input_kapten
 		WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
-		  AND DATE(created_at) = CURRENT_DATE
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
 	`, implantID, sellerID, req.JenisRitase, req.RitaseKe).Scan(&locAwb, &locKoli, &locEcer, &locHV, &locAwbHv)
 
 	h.bus.Publish("force_refresh", "kapten_cargo_input")
@@ -379,6 +382,452 @@ func (h *Handler) PostCargoInput(c echo.Context) error {
 		"total_hv_lokasi":     locHV,
 		"total_awb_hv_lokasi": locAwbHv,
 	})
+}
+
+// kaptenCargoTotals adalah nilai 16 metrik muatan yang dipakai untuk
+// membandingkan input dengan realisasi pengambilan.
+type kaptenCargoTotals struct {
+	AWB       int
+	KoliJKT   int
+	KoliSEG   int
+	KoliBTN   int
+	EcerJKT   int
+	EcerSEG   int
+	EcerBTN   int
+	KoliHVJKT int
+	KoliHVSEG int
+	KoliHVBTN int
+	EcerHVJKT int
+	EcerHVSEG int
+	EcerHVBTN int
+	AwbHVJKT  int
+	AwbHVSEG  int
+	AwbHVBTN  int
+}
+
+func (t *kaptenCargoTotals) scanDest() []interface{} {
+	return []interface{}{
+		&t.AWB,
+		&t.KoliJKT, &t.KoliSEG, &t.KoliBTN,
+		&t.EcerJKT, &t.EcerSEG, &t.EcerBTN,
+		&t.KoliHVJKT, &t.KoliHVSEG, &t.KoliHVBTN,
+		&t.EcerHVJKT, &t.EcerHVSEG, &t.EcerHVBTN,
+		&t.AwbHVJKT, &t.AwbHVSEG, &t.AwbHVBTN,
+	}
+}
+
+func (t kaptenCargoTotals) add(o kaptenCargoTotals) kaptenCargoTotals {
+	t.AWB += o.AWB
+	t.KoliJKT += o.KoliJKT
+	t.KoliSEG += o.KoliSEG
+	t.KoliBTN += o.KoliBTN
+	t.EcerJKT += o.EcerJKT
+	t.EcerSEG += o.EcerSEG
+	t.EcerBTN += o.EcerBTN
+	t.KoliHVJKT += o.KoliHVJKT
+	t.KoliHVSEG += o.KoliHVSEG
+	t.KoliHVBTN += o.KoliHVBTN
+	t.EcerHVJKT += o.EcerHVJKT
+	t.EcerHVSEG += o.EcerHVSEG
+	t.EcerHVBTN += o.EcerHVBTN
+	t.AwbHVJKT += o.AwbHVJKT
+	t.AwbHVSEG += o.AwbHVSEG
+	t.AwbHVBTN += o.AwbHVBTN
+	return t
+}
+
+func (t kaptenCargoTotals) total() int {
+	return t.AWB + t.KoliJKT + t.KoliSEG + t.KoliBTN +
+		t.EcerJKT + t.EcerSEG + t.EcerBTN +
+		t.KoliHVJKT + t.KoliHVSEG + t.KoliHVBTN +
+		t.EcerHVJKT + t.EcerHVSEG + t.EcerHVBTN +
+		t.AwbHVJKT + t.AwbHVSEG + t.AwbHVBTN
+}
+
+// shortage mengembalikan nama metrik pertama yang nilainya lebih kecil dari
+// realisasi pengambilan, atau string kosong bila semua masih aman.
+func (t kaptenCargoTotals) shortage(taken kaptenCargoTotals) string {
+	checks := []struct {
+		nama string
+		now  int
+		min  int
+	}{
+		{"AWB", t.AWB, taken.AWB},
+		{"Koli JKT", t.KoliJKT, taken.KoliJKT},
+		{"Koli SEG", t.KoliSEG, taken.KoliSEG},
+		{"Koli BTN", t.KoliBTN, taken.KoliBTN},
+		{"Ecer JKT", t.EcerJKT, taken.EcerJKT},
+		{"Ecer SEG", t.EcerSEG, taken.EcerSEG},
+		{"Ecer BTN", t.EcerBTN, taken.EcerBTN},
+		{"Koli HV JKT", t.KoliHVJKT, taken.KoliHVJKT},
+		{"Koli HV SEG", t.KoliHVSEG, taken.KoliHVSEG},
+		{"Koli HV BTN", t.KoliHVBTN, taken.KoliHVBTN},
+		{"Ecer HV JKT", t.EcerHVJKT, taken.EcerHVJKT},
+		{"Ecer HV SEG", t.EcerHVSEG, taken.EcerHVSEG},
+		{"Ecer HV BTN", t.EcerHVBTN, taken.EcerHVBTN},
+		{"AWB HV JKT", t.AwbHVJKT, taken.AwbHVJKT},
+		{"AWB HV SEG", t.AwbHVSEG, taken.AwbHVSEG},
+		{"AWB HV BTN", t.AwbHVBTN, taken.AwbHVBTN},
+	}
+	for _, c := range checks {
+		if c.now < c.min {
+			return fmt.Sprintf("%s (input %d, sudah diambil %d)", c.nama, c.now, c.min)
+		}
+	}
+	return ""
+}
+
+// GetCargoInputs mengambil riwayat input muatan hari ini (WIB) untuk grup
+// jenis_ritase + ritase_ke yang sedang aktif.
+// GET /api/v1/kapten/cargo-inputs?jenis_ritase=outgoing&ritase_ke=1
+func (h *Handler) GetCargoInputs(c echo.Context) error {
+	ctx0, cancel0 := context.WithTimeout(c.Request().Context(), 5*time.Second)
+	defer cancel0()
+	implantID, sellerID := h.lokasiKapten(ctx0, c)
+	if implantID == 0 && sellerID == 0 {
+		return response.Error(c, http.StatusBadRequest, "akun kapten tidak terkait dengan implant/seller")
+	}
+
+	jenisRitase := c.QueryParam("jenis_ritase")
+	if jenisRitase == "" {
+		jenisRitase = "outgoing"
+	}
+	ritaseKe := 0
+	fmt.Sscanf(c.QueryParam("ritase_ke"), "%d", &ritaseKe)
+	if ritaseKe == 0 {
+		ritaseKe = 1
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+	defer cancel()
+
+	rows, err := h.DB.Query(ctx, `
+		SELECT id, jenis_ritase, ritase_ke,
+		       COALESCE(jumlah_awb, 0),
+		       COALESCE(koli_jkt, 0), COALESCE(koli_seg, 0), COALESCE(koli_btn, 0),
+		       COALESCE(ecer_jkt, 0), COALESCE(ecer_seg, 0), COALESCE(ecer_btn, 0),
+		       COALESCE(koli_hv_jkt, 0), COALESCE(koli_hv_seg, 0), COALESCE(koli_hv_btn, 0),
+		       COALESCE(ecer_hv_jkt, 0), COALESCE(ecer_hv_seg, 0), COALESCE(ecer_hv_btn, 0),
+		       COALESCE(awb_hv_jkt, 0), COALESCE(awb_hv_seg, 0), COALESCE(awb_hv_btn, 0),
+		       COALESCE(foto_manifest_url, ''), COALESCE(catatan, ''),
+		       COALESCE(id_ritase, 0), created_at
+		FROM input_kapten
+		WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+		ORDER BY created_at DESC, id DESC
+	`, implantID, sellerID, jenisRitase, ritaseKe)
+	if err != nil {
+		log.Printf("[Kapten] gagal ambil cargo-inputs implant %d seller %d: %v", implantID, sellerID, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal mengambil riwayat input")
+	}
+	defer rows.Close()
+
+	var list []map[string]interface{}
+	for rows.Next() {
+		var (
+			id        int64
+			jenisRow  string
+			ritaseRow int
+			t         kaptenCargoTotals
+			fotoURL   string
+			catatan   string
+			idRitase  int64
+			createdAt time.Time
+		)
+		if err := rows.Scan(&id, &jenisRow, &ritaseRow,
+			&t.AWB,
+			&t.KoliJKT, &t.KoliSEG, &t.KoliBTN,
+			&t.EcerJKT, &t.EcerSEG, &t.EcerBTN,
+			&t.KoliHVJKT, &t.KoliHVSEG, &t.KoliHVBTN,
+			&t.EcerHVJKT, &t.EcerHVSEG, &t.EcerHVBTN,
+			&t.AwbHVJKT, &t.AwbHVSEG, &t.AwbHVBTN,
+			&fotoURL, &catatan, &idRitase, &createdAt); err != nil {
+			log.Printf("[Kapten] scan cargo-inputs error: %v", err)
+			continue
+		}
+		list = append(list, map[string]interface{}{
+			"id":           id,
+			"jenis_ritase": jenisRow,
+			"ritase_ke":    ritaseRow,
+			"jumlah_awb":   t.AWB,
+			"koli_jkt":     t.KoliJKT, "koli_seg": t.KoliSEG, "koli_btn": t.KoliBTN,
+			"ecer_jkt": t.EcerJKT, "ecer_seg": t.EcerSEG, "ecer_btn": t.EcerBTN,
+			"koli_hv_jkt": t.KoliHVJKT, "koli_hv_seg": t.KoliHVSEG, "koli_hv_btn": t.KoliHVBTN,
+			"ecer_hv_jkt": t.EcerHVJKT, "ecer_hv_seg": t.EcerHVSEG, "ecer_hv_btn": t.EcerHVBTN,
+			"awb_hv_jkt": t.AwbHVJKT, "awb_hv_seg": t.AwbHVSEG, "awb_hv_btn": t.AwbHVBTN,
+			"koli_hv":           t.KoliHVJKT + t.KoliHVSEG + t.KoliHVBTN,
+			"hv_awb":            t.EcerHVJKT + t.EcerHVSEG + t.EcerHVBTN,
+			"ecer_hv":           t.EcerHVJKT + t.EcerHVSEG + t.EcerHVBTN,
+			"awb_hv":            t.AwbHVJKT + t.AwbHVSEG + t.AwbHVBTN,
+			"total_koli":        t.KoliJKT + t.KoliSEG + t.KoliBTN,
+			"total_ecer":        t.EcerJKT + t.EcerSEG + t.EcerBTN,
+			"total_hv":          t.KoliHVJKT + t.KoliHVSEG + t.KoliHVBTN + t.EcerHVJKT + t.EcerHVSEG + t.EcerHVBTN + t.AwbHVJKT + t.AwbHVSEG + t.AwbHVBTN,
+			"foto_manifest_url": fotoURL,
+			"catatan":           catatan,
+			"id_ritase":         idRitase,
+			"editable":          idRitase == 0,
+			"created_at":        createdAt.Format(time.RFC3339),
+		})
+	}
+
+	if list == nil {
+		list = []map[string]interface{}{}
+	}
+
+	return response.OK(c, map[string]interface{}{"items": list})
+}
+
+// UpdateCargoInput mengoreksi satu baris input muatan yang belum dikonfirmasi.
+// PUT /api/v1/kapten/cargo-input/:id
+func (h *Handler) UpdateCargoInput(c echo.Context) error {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return response.Error(c, http.StatusBadRequest, "id input tidak valid")
+	}
+
+	ctx0, cancel0 := context.WithTimeout(c.Request().Context(), 5*time.Second)
+	defer cancel0()
+	implantID, sellerID := h.lokasiKapten(ctx0, c)
+	if implantID == 0 && sellerID == 0 {
+		return response.Error(c, http.StatusBadRequest, "akun kapten tidak terkait dengan implant/seller")
+	}
+
+	var req KaptenCargoInputRequest
+	if err := c.Bind(&req); err != nil {
+		return response.Error(c, http.StatusBadRequest, "format request tidak valid")
+	}
+
+	clamp0 := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
+	req.JumlahAWB = clamp0(req.JumlahAWB)
+	req.KoliJKT, req.KoliSEG, req.KoliBTN = clamp0(req.KoliJKT), clamp0(req.KoliSEG), clamp0(req.KoliBTN)
+	req.EcerJKT, req.EcerSEG, req.EcerBTN = clamp0(req.EcerJKT), clamp0(req.EcerSEG), clamp0(req.EcerBTN)
+	hvKoliJkt, hvKoliSeg, hvKoliBtn := normalisasiHV(req.KoliHV, 0, req.KoliHVJKT, req.KoliHVSEG, req.KoliHVBTN)
+	hvEcerJkt, hvEcerSeg, hvEcerBtn := normalisasiHV(req.HvAwb, req.EcerHV, req.EcerHVJKT, req.EcerHVSEG, req.EcerHVBTN)
+	hvAwbJkt, hvAwbSeg, hvAwbBtn := normalisasiHV(req.AwbHv, 0, req.AwbHvJKT, req.AwbHvSEG, req.AwbHvBTN)
+
+	baru := kaptenCargoTotals{
+		AWB:       req.JumlahAWB,
+		KoliJKT:   req.KoliJKT,
+		KoliSEG:   req.KoliSEG,
+		KoliBTN:   req.KoliBTN,
+		EcerJKT:   req.EcerJKT,
+		EcerSEG:   req.EcerSEG,
+		EcerBTN:   req.EcerBTN,
+		KoliHVJKT: hvKoliJkt, KoliHVSEG: hvKoliSeg, KoliHVBTN: hvKoliBtn,
+		EcerHVJKT: hvEcerJkt, EcerHVSEG: hvEcerSeg, EcerHVBTN: hvEcerBtn,
+		AwbHVJKT: hvAwbJkt, AwbHVSEG: hvAwbSeg, AwbHVBTN: hvAwbBtn,
+	}
+	if baru.total() == 0 {
+		return response.Error(c, http.StatusBadRequest, "minimal isi salah satu jumlah muatan")
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+	defer cancel()
+
+	tx, err := h.DB.Begin(ctx)
+	if err != nil {
+		return response.Error(c, http.StatusInternalServerError, "gagal memulai transaksi")
+	}
+	defer tx.Rollback(ctx)
+
+	var jenisRitase string
+	var ritaseKe int
+	var idRitase int64
+	err = tx.QueryRow(ctx, `
+		SELECT jenis_ritase, ritase_ke, COALESCE(id_ritase, 0)
+		FROM input_kapten
+		WHERE id = $1 AND (id_implant = $2 OR id_seller = $3)
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+		FOR UPDATE
+	`, id, implantID, sellerID).Scan(&jenisRitase, &ritaseKe, &idRitase)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return response.Error(c, http.StatusNotFound, "input tidak ditemukan atau bukan milik lokasi ini")
+	}
+	if err != nil {
+		log.Printf("[Kapten] gagal ambil input_kapten %d: %v", id, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal mengambil data input")
+	}
+	if idRitase != 0 {
+		return response.Error(c, http.StatusConflict, "input sudah dikonfirmasi dan tidak bisa diubah")
+	}
+
+	var lain, diambil kaptenCargoTotals
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(jumlah_awb), 0),
+		       COALESCE(SUM(koli_jkt), 0), COALESCE(SUM(koli_seg), 0), COALESCE(SUM(koli_btn), 0),
+		       COALESCE(SUM(ecer_jkt), 0), COALESCE(SUM(ecer_seg), 0), COALESCE(SUM(ecer_btn), 0),
+		       COALESCE(SUM(koli_hv_jkt), 0), COALESCE(SUM(koli_hv_seg), 0), COALESCE(SUM(koli_hv_btn), 0),
+		       COALESCE(SUM(ecer_hv_jkt), 0), COALESCE(SUM(ecer_hv_seg), 0), COALESCE(SUM(ecer_hv_btn), 0),
+		       COALESCE(SUM(awb_hv_jkt), 0), COALESCE(SUM(awb_hv_seg), 0), COALESCE(SUM(awb_hv_btn), 0)
+		FROM input_kapten
+		WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
+		  AND id <> $5
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+	`, implantID, sellerID, jenisRitase, ritaseKe, id).Scan(lain.scanDest()...); err != nil {
+		log.Printf("[Kapten] gagal hitung input lain grup %s-%d: %v", jenisRitase, ritaseKe, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menghitung total muatan")
+	}
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(jumlah_awb), 0),
+		       COALESCE(SUM(koli_jkt), 0), COALESCE(SUM(koli_seg), 0), COALESCE(SUM(koli_btn), 0),
+		       COALESCE(SUM(ecer_jkt), 0), COALESCE(SUM(ecer_seg), 0), COALESCE(SUM(ecer_btn), 0),
+		       COALESCE(SUM(koli_hv_jkt), 0), COALESCE(SUM(koli_hv_seg), 0), COALESCE(SUM(koli_hv_btn), 0),
+		       COALESCE(SUM(ecer_hv_jkt), 0), COALESCE(SUM(ecer_hv_seg), 0), COALESCE(SUM(ecer_hv_btn), 0),
+		       COALESCE(SUM(awb_hv_jkt), 0), COALESCE(SUM(awb_hv_seg), 0), COALESCE(SUM(awb_hv_btn), 0)
+		FROM konfirmasi_penjemputan
+		WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+	`, implantID, sellerID, jenisRitase, ritaseKe).Scan(diambil.scanDest()...); err != nil {
+		log.Printf("[Kapten] gagal hitung pengambilan grup %s-%d: %v", jenisRitase, ritaseKe, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menghitung pengambilan")
+	}
+	if msg := lain.add(baru).shortage(diambil); msg != "" {
+		return response.Error(c, http.StatusConflict, "muatan tidak boleh kurang dari yang sudah diambil: "+msg)
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE input_kapten
+		SET jumlah_awb = $1,
+		    koli_jkt = $2, koli_seg = $3, koli_btn = $4,
+		    ecer_jkt = $5, ecer_seg = $6, ecer_btn = $7,
+		    koli_hv_jkt = $8, koli_hv_seg = $9, koli_hv_btn = $10,
+		    ecer_hv_jkt = $11, ecer_hv_seg = $12, ecer_hv_btn = $13,
+		    awb_hv_jkt = $14, awb_hv_seg = $15, awb_hv_btn = $16,
+		    foto_manifest_url = COALESCE(NULLIF($17, ''), foto_manifest_url),
+		    catatan = $18,
+		    updated_at = NOW()
+		WHERE id = $19 AND (id_implant = $20 OR id_seller = $21)
+		  AND id_ritase IS NULL
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+	`, req.JumlahAWB,
+		req.KoliJKT, req.KoliSEG, req.KoliBTN,
+		req.EcerJKT, req.EcerSEG, req.EcerBTN,
+		hvKoliJkt, hvKoliSeg, hvKoliBtn,
+		hvEcerJkt, hvEcerSeg, hvEcerBtn,
+		hvAwbJkt, hvAwbSeg, hvAwbBtn,
+		req.FotoManifestURL, req.Catatan, id, implantID, sellerID)
+	if err != nil {
+		log.Printf("[Kapten] gagal update input_kapten %d: %v", id, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menyimpan perubahan")
+	}
+	if tag.RowsAffected() == 0 {
+		return response.Error(c, http.StatusConflict, "input sudah dikonfirmasi dan tidak bisa diubah")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		log.Printf("[Kapten] gagal commit update input_kapten %d: %v", id, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menyimpan perubahan")
+	}
+
+	h.bus.Publish("force_refresh", "kapten_cargo_input")
+	return response.OK(c, map[string]interface{}{"id": id, "is_updated": true})
+}
+
+// DeleteCargoInput menghapus satu baris input muatan yang belum dikonfirmasi.
+// DELETE /api/v1/kapten/cargo-input/:id
+func (h *Handler) DeleteCargoInput(c echo.Context) error {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return response.Error(c, http.StatusBadRequest, "id input tidak valid")
+	}
+
+	ctx0, cancel0 := context.WithTimeout(c.Request().Context(), 5*time.Second)
+	defer cancel0()
+	implantID, sellerID := h.lokasiKapten(ctx0, c)
+	if implantID == 0 && sellerID == 0 {
+		return response.Error(c, http.StatusBadRequest, "akun kapten tidak terkait dengan implant/seller")
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+	defer cancel()
+
+	tx, err := h.DB.Begin(ctx)
+	if err != nil {
+		return response.Error(c, http.StatusInternalServerError, "gagal memulai transaksi")
+	}
+	defer tx.Rollback(ctx)
+
+	var jenisRitase string
+	var ritaseKe int
+	var idRitase int64
+	err = tx.QueryRow(ctx, `
+		SELECT jenis_ritase, ritase_ke, COALESCE(id_ritase, 0)
+		FROM input_kapten
+		WHERE id = $1 AND (id_implant = $2 OR id_seller = $3)
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+		FOR UPDATE
+	`, id, implantID, sellerID).Scan(&jenisRitase, &ritaseKe, &idRitase)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return response.Error(c, http.StatusNotFound, "input tidak ditemukan atau bukan milik lokasi ini")
+	}
+	if err != nil {
+		log.Printf("[Kapten] gagal ambil input_kapten %d: %v", id, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal mengambil data input")
+	}
+	if idRitase != 0 {
+		return response.Error(c, http.StatusConflict, "input sudah dikonfirmasi dan tidak bisa dihapus")
+	}
+
+	var lain, diambil kaptenCargoTotals
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(jumlah_awb), 0),
+		       COALESCE(SUM(koli_jkt), 0), COALESCE(SUM(koli_seg), 0), COALESCE(SUM(koli_btn), 0),
+		       COALESCE(SUM(ecer_jkt), 0), COALESCE(SUM(ecer_seg), 0), COALESCE(SUM(ecer_btn), 0),
+		       COALESCE(SUM(koli_hv_jkt), 0), COALESCE(SUM(koli_hv_seg), 0), COALESCE(SUM(koli_hv_btn), 0),
+		       COALESCE(SUM(ecer_hv_jkt), 0), COALESCE(SUM(ecer_hv_seg), 0), COALESCE(SUM(ecer_hv_btn), 0),
+		       COALESCE(SUM(awb_hv_jkt), 0), COALESCE(SUM(awb_hv_seg), 0), COALESCE(SUM(awb_hv_btn), 0)
+		FROM input_kapten
+		WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
+		  AND id <> $5
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+	`, implantID, sellerID, jenisRitase, ritaseKe, id).Scan(lain.scanDest()...); err != nil {
+		log.Printf("[Kapten] gagal hitung input lain grup %s-%d: %v", jenisRitase, ritaseKe, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menghitung total muatan")
+	}
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(jumlah_awb), 0),
+		       COALESCE(SUM(koli_jkt), 0), COALESCE(SUM(koli_seg), 0), COALESCE(SUM(koli_btn), 0),
+		       COALESCE(SUM(ecer_jkt), 0), COALESCE(SUM(ecer_seg), 0), COALESCE(SUM(ecer_btn), 0),
+		       COALESCE(SUM(koli_hv_jkt), 0), COALESCE(SUM(koli_hv_seg), 0), COALESCE(SUM(koli_hv_btn), 0),
+		       COALESCE(SUM(ecer_hv_jkt), 0), COALESCE(SUM(ecer_hv_seg), 0), COALESCE(SUM(ecer_hv_btn), 0),
+		       COALESCE(SUM(awb_hv_jkt), 0), COALESCE(SUM(awb_hv_seg), 0), COALESCE(SUM(awb_hv_btn), 0)
+		FROM konfirmasi_penjemputan
+		WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+	`, implantID, sellerID, jenisRitase, ritaseKe).Scan(diambil.scanDest()...); err != nil {
+		log.Printf("[Kapten] gagal hitung pengambilan grup %s-%d: %v", jenisRitase, ritaseKe, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menghitung pengambilan")
+	}
+	if msg := lain.shortage(diambil); msg != "" {
+		return response.Error(c, http.StatusConflict, "input tidak bisa dihapus karena sudah ada pengambilan: "+msg)
+	}
+
+	tag, err := tx.Exec(ctx, `
+		DELETE FROM input_kapten
+		WHERE id = $1 AND (id_implant = $2 OR id_seller = $3)
+		  AND id_ritase IS NULL
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+	`, id, implantID, sellerID)
+	if err != nil {
+		log.Printf("[Kapten] gagal hapus input_kapten %d: %v", id, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menghapus input")
+	}
+	if tag.RowsAffected() == 0 {
+		return response.Error(c, http.StatusConflict, "input sudah dikonfirmasi dan tidak bisa dihapus")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		log.Printf("[Kapten] gagal commit hapus input_kapten %d: %v", id, err)
+		return response.Error(c, http.StatusInternalServerError, "gagal menghapus input")
+	}
+
+	h.bus.Publish("force_refresh", "kapten_cargo_input")
+	return response.OK(c, map[string]interface{}{"id": id, "deleted": true})
 }
 
 // GetSellerInfo mengambil info seller yang terkait dengan kapten (legacy).
@@ -501,15 +950,15 @@ func (h *Handler) GetTodayCargo(c echo.Context) error {
 		       COALESCE(SUM(awb_hv_jkt), 0), COALESCE(SUM(awb_hv_seg), 0), COALESCE(SUM(awb_hv_btn), 0),
 		       COALESCE((SELECT foto_manifest_url FROM input_kapten
 		                 WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
-		                   AND DATE(created_at) = CURRENT_DATE AND foto_manifest_url IS NOT NULL
+		                   AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date AND foto_manifest_url IS NOT NULL
 		                 ORDER BY id DESC LIMIT 1), ''),
 		       COALESCE((SELECT catatan FROM input_kapten
 		                 WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
-		                   AND DATE(created_at) = CURRENT_DATE AND catatan IS NOT NULL AND catatan != ''
+		                   AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date AND catatan IS NOT NULL AND catatan != ''
 		                 ORDER BY id DESC LIMIT 1), '')
 		FROM input_kapten
 		WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
-		  AND DATE(created_at) = CURRENT_DATE
+		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
 	`, implantID, sellerID, jenisRitase, ritaseKe).Scan(&awb, &koliJkt, &koliSeg, &koliBtn,
 		&ecerJkt, &ecerSeg, &ecerBtn,
 		&koliHvJkt, &koliHvSeg, &koliHvBtn,
@@ -754,4 +1203,4 @@ func (h *Handler) SelectImplant(c echo.Context) error {
 // Satu konfirmasi menautkan SEMUA input hari ini yang masih NULL dalam grup
 // (seller kapten + jenis_ritase + ritase_ke) ke satu ritase (trip) SEKALIGUS
 // mencatat berapa yang diambil driver (diambil_*), foto bukti, dan catatan.
-// Boleh dikonfirmasi berkali-kali (ambil bertahap) â€” sisa = input âˆ’ akumulasi diambil.
+// Boleh dikonfirmasi berkali-kali (ambil bertahap) â€” sisa = input âˆ’ akumulasi diambil.

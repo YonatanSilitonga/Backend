@@ -84,6 +84,27 @@ func (h *APIHandler) ambilJadwalDB(ctx context.Context, jenis string, ritaseKe i
 	return jm, js
 }
 
+var namaBulanIndonesia = [...]string{
+	"Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
+	"Jul", "Agu", "Sep", "Okt", "Nov", "Des",
+}
+
+// labelTanggalRitase memberi label ramah untuk badge tanggal.
+// Relatif ke hari ini (server); selain itu tampilkan tanggal singkat.
+func labelTanggalRitase(tanggalStr, hariIniStr, besokStr string) string {
+	if tanggalStr == hariIniStr {
+		return "Hari Ini"
+	}
+	if tanggalStr == besokStr {
+		return "Besok"
+	}
+	t, err := time.Parse("2006-01-02", tanggalStr)
+	if err != nil {
+		return tanggalStr
+	}
+	return fmt.Sprintf("%02d %s %d", t.Day(), namaBulanIndonesia[t.Month()-1], t.Year())
+}
+
 // Fixed Route Template Definitions for 1-Click Auto-Generate
 var defaultFixedRoutes = []FixedRoute{
 	{
@@ -305,8 +326,19 @@ func (h *APIHandler) AdminPreviewGenerateDailyRitase(c echo.Context) error {
 		loc = time.FixedZone("WIB", 7*60*60)
 	}
 	nowWIB := time.Now().In(loc)
-	hariIniStr := nowWIB.Format("2006-01-02")
-	besokStr := nowWIB.AddDate(0, 0, 1).Format("2006-01-02")
+	serverTodayStr := nowWIB.Format("2006-01-02")
+	serverBesokStr := nowWIB.AddDate(0, 0, 1).Format("2006-01-02")
+
+	// Tanggal dasar generate: dari query ?tanggal=YYYY-MM-DD (WIB),
+	// fallback ke hari ini jika kosong/tidak valid.
+	baseDate := nowWIB
+	if tgl := strings.TrimSpace(c.QueryParam("tanggal")); tgl != "" {
+		if parsed, err := time.ParseInLocation("2006-01-02", tgl, loc); err == nil {
+			baseDate = parsed
+		}
+	}
+	baseDateStr := baseDate.Format("2006-01-02")
+	nextDateStr := baseDate.AddDate(0, 0, 1).Format("2006-01-02")
 
 	// 1. Fetch Master Data to Maps
 	drivers := make(map[int64]string)
@@ -387,7 +419,7 @@ func (h *APIHandler) AdminPreviewGenerateDailyRitase(c echo.Context) error {
 
 	// 3. Map Routes to Preview Format
 	var previewRoutes []PreviewRoute
-	var countHariIni, countBesok int
+	var countBase, countNext int
 
 	for _, fr := range routesToUse {
 		driverName := fmt.Sprintf("Driver #%d", fr.IDDriver)
@@ -407,23 +439,23 @@ func (h *APIHandler) AdminPreviewGenerateDailyRitase(c echo.Context) error {
 		}
 		jm, _ := h.ambilJadwalDB(ctx, jenisPasti, fr.RitaseKe)
 
-		var tanggalStr, tanggalLabel, jamMulaiStr string
+		var tanggalStr, jamMulaiStr string
 		if jms, ok := jm.(string); ok && len(jms) >= 2 {
 			jam, _ := strconv.Atoi(jms[:2])
 			jamMulaiStr = jms
 			if jam < 7 {
-				tanggalStr = besokStr
-				tanggalLabel = "Besok"
-				countBesok++
+				tanggalStr = nextDateStr
 			} else {
-				tanggalStr = hariIniStr
-				tanggalLabel = "Hari Ini"
-				countHariIni++
+				tanggalStr = baseDateStr
 			}
 		} else {
-			tanggalStr = hariIniStr
-			tanggalLabel = "Hari Ini"
-			countHariIni++
+			tanggalStr = baseDateStr
+		}
+		tanggalLabel := labelTanggalRitase(tanggalStr, serverTodayStr, serverBesokStr)
+		if tanggalStr == baseDateStr {
+			countBase++
+		} else if tanggalStr == nextDateStr {
+			countNext++
 		}
 
 		previewStops := make([]PreviewStop, 0)
@@ -472,8 +504,12 @@ func (h *APIHandler) AdminPreviewGenerateDailyRitase(c echo.Context) error {
 
 	return response.OK(c, map[string]interface{}{
 		"total_preview":  len(previewRoutes),
-		"total_hari_ini": countHariIni,
-		"total_besok":    countBesok,
+		"total_hari_ini": countBase,
+		"total_besok":    countNext,
+		"total_base":     countBase,
+		"total_next":     countNext,
+		"base_tanggal":   baseDateStr,
+		"next_tanggal":   nextDateStr,
 		"routes":         previewRoutes,
 	})
 }
@@ -673,4 +709,3 @@ func (h *APIHandler) AdminGenerateDailyRitase(c echo.Context) error {
 		"message":         fmt.Sprintf("Berhasil generate %d ritase harian (%d rute dilewati karena sudah ada/selesai)!", countGenerated, countSkipped),
 	})
 }
-

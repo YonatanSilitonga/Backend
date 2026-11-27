@@ -20,3 +20,5 @@ Thumbs.db
 
 # ===== Logs =====
 *.log
+uploads/manifest/manifest_r0_1792159685080.webp
+*.webp
