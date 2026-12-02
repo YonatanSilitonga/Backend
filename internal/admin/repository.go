@@ -460,7 +460,7 @@ func (r *Repository) UpdateKaryawan(ctx context.Context, id int64, req KaryawanR
 		status = "aktif"
 	}
 	_, err := r.db.Exec(ctx, `
-		UPDATE karyawan SET nik=$1, nama=$2, jabatan=$3, penempatan=$4, tempat_penugasan=$5,
+		UPDATE karyawan SET nik=COALESCE($1, nik), nama=$2, jabatan=$3, penempatan=$4, tempat_penugasan=$5,
 		                    shift=$6, peran=$7, status=$8
 		WHERE id_karyawan=$9`,
 		req.NIK, req.Nama, req.Jabatan, req.Penempatan, req.TempatPenugasan, req.Shift, req.Peran, status, id,

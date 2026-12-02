@@ -2,6 +2,7 @@ package kapten
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v4"
 
 	appMiddleware "backend/internal/pkg/middleware"
@@ -16,9 +18,12 @@ import (
 )
 
 type ConfirmPickupRequest struct {
-	JenisRitase string `json:"jenis_ritase"` // 'outgoing' (default) atau 'incoming'
-	RitaseKe    int    `json:"ritase_ke"`    // 1, 2, atau 3
-	IDRitase    int64  `json:"id_ritase"`    // trip yang dipilih kapten
+	JenisRitase  string `json:"jenis_ritase"` // 'outgoing' (default) atau 'incoming'
+	RitaseKe     int    `json:"ritase_ke"`    // ritase aktual yang dipilih kapten
+	RitaseKeAsal int    `json:"ritase_ke_asal"`
+	TanggalAsal  string `json:"tanggal_asal"`
+	RequestID    string `json:"request_id"`
+	IDRitase     int64  `json:"id_ritase"` // trip yang dipilih kapten
 
 	DiambilAWB       int `json:"diambil_awb"`
 	DiambilKoliJKT   int `json:"diambil_koli_jkt"`
@@ -70,6 +75,16 @@ func (h *Handler) ConfirmPickup(c echo.Context) error {
 	if req.IDRitase <= 0 {
 		return response.Error(c, http.StatusBadRequest, "id_ritase wajib dipilih")
 	}
+	if req.RitaseKeAsal <= 0 {
+		req.RitaseKeAsal = req.RitaseKe
+	}
+	wib, _ := time.LoadLocation("Asia/Jakarta")
+	if wib == nil {
+		wib = time.FixedZone("WIB", 7*60*60)
+	}
+	if _, err := time.ParseInLocation("2006-01-02", req.TanggalAsal, wib); err != nil {
+		req.TanggalAsal = time.Now().In(wib).Format("2006-01-02")
+	}
 	// Pertahanan: angka negatif dijepit ke 0.
 	clamp := func(v int) int {
 		if v < 0 {
@@ -104,6 +119,18 @@ func (h *Handler) ConfirmPickup(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 15*time.Second)
 	defer cancel()
 
+	if req.RequestID != "" {
+		var existingID int64
+		if err := h.DB.QueryRow(ctx, `
+			SELECT id FROM konfirmasi_penjemputan WHERE request_id = $1
+		`, req.RequestID).Scan(&existingID); err == nil {
+			return response.OK(c, map[string]interface{}{
+				"id": existingID, "id_ritase": req.IDRitase,
+				"duplikat": true, "message": "Konfirmasi sudah tercatat",
+			})
+		}
+	}
+
 	tx, err := h.DB.Begin(ctx)
 	if err != nil {
 		return response.Error(c, http.StatusInternalServerError, "gagal memulai transaksi: "+err.Error())
@@ -116,8 +143,8 @@ func (h *Handler) ConfirmPickup(c echo.Context) error {
 		pointID, _ = h.implantPointForUser(ctx, tx, uid, implantID)
 	}
 
-	// 1. Validasi: ritase harus ada, belum selesai, singgah di lokasi kapten,
-	//    dan jenis + ritase_ke-nya sama dengan grup yang dikonfirmasi.
+	// 1. Validasi: ritase harus ada, belum selesai, dan singgah di lokasi kapten.
+	//    Ritase aktual tidak perlu memiliki ritase_ke yang sama dengan grup asal.
 	var foundID int64
 	err = tx.QueryRow(ctx, `
 		SELECT r.id_ritase FROM ritase r
@@ -125,10 +152,9 @@ func (h *Handler) ConfirmPickup(c echo.Context) error {
 		                   AND (rs.id_implant = $1 OR rs.id_implant = $2 OR rs.id_seller = $3)
 		WHERE r.id_ritase = $4
 		  AND r.status != 'selesai'
-		  AND r.jenis_ritase = $5 AND r.ritase_ke = $6
-		  AND r.tanggal BETWEEN ((now() AT TIME ZONE 'Asia/Jakarta')::date - 1)
-		                    AND ((now() AT TIME ZONE 'Asia/Jakarta')::date + 1)
-	`, implantID, pointID, sellerID, req.IDRitase, req.JenisRitase, req.RitaseKe).Scan(&foundID)
+		  AND r.jenis_ritase = $5
+		  AND r.tanggal BETWEEN $6::date - 1 AND $6::date + 1
+	`, implantID, pointID, sellerID, req.IDRitase, req.JenisRitase, req.TanggalAsal).Scan(&foundID)
 	if err != nil {
 		log.Printf("[Kapten] konfirmasi ditolak implant %d seller %d -> ritase %d: %v", implantID, sellerID, req.IDRitase, err)
 		return response.Error(c, http.StatusBadRequest, "ritase tidak valid untuk lokasi ini (bukan jadwal yang singgah ke sini)")
@@ -152,12 +178,15 @@ func (h *Handler) ConfirmPickup(c echo.Context) error {
 		catatan = req.Catatan
 	}
 	var idKonfirmasi int64
-	var colImplant, colSeller interface{}
+	var colImplant, colSeller, colRequestID interface{}
 	if implantID > 0 {
 		colImplant = implantID
 	}
 	if sellerID > 0 {
 		colSeller = sellerID
+	}
+	if req.RequestID != "" {
+		colRequestID = req.RequestID
 	}
 	err = tx.QueryRow(ctx, `
 		INSERT INTO konfirmasi_penjemputan (
@@ -168,25 +197,33 @@ func (h *Handler) ConfirmPickup(c echo.Context) error {
 			koli_hv_jkt, koli_hv_seg, koli_hv_btn,
 			ecer_hv_jkt, ecer_hv_seg, ecer_hv_btn,
 			awb_hv_jkt, awb_hv_seg, awb_hv_btn,
-			foto_penjemputan_url, catatan, id_titik_implant
+			foto_penjemputan_url, catatan, id_titik_implant, request_id
 		) VALUES (
 			$1, $2, $3, $4, $5, $6,
 			$7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
 			$20, $21, $22,
-			$23, $24, $25
-		) RETURNING id
-	`, req.IDRitase, colSeller, colImplant, userID, req.JenisRitase, req.RitaseKe,
+			$23, $24, $25, $26
+		)
+		ON CONFLICT (request_id) WHERE request_id IS NOT NULL DO NOTHING
+		RETURNING id
+	`, req.IDRitase, colSeller, colImplant, userID, req.JenisRitase, req.RitaseKeAsal,
 		req.DiambilAWB,
 		req.DiambilKoliJKT, req.DiambilKoliSEG, req.DiambilKoliBTN,
 		req.DiambilEcerJKT, req.DiambilEcerSEG, req.DiambilEcerBTN,
 		req.DiambilKoliHVJKT, req.DiambilKoliHVSEG, req.DiambilKoliHVBTN,
 		req.DiambilEcerHVJKT, req.DiambilEcerHVSEG, req.DiambilEcerHVBTN,
 		req.DiambilAwbHVJKT, req.DiambilAwbHVSEG, req.DiambilAwbHVBTN,
-		fotoURL, catatan, colTitik,
+		fotoURL, catatan, colTitik, colRequestID,
 	).Scan(&idKonfirmasi)
 	if err != nil {
-		log.Printf("[Kapten] gagal insert konfirmasi_penjemputan: %v", err)
-		return response.Error(c, http.StatusInternalServerError, "gagal menyimpan serah terima")
+		if req.RequestID != "" && errors.Is(err, pgx.ErrNoRows) {
+			_ = tx.QueryRow(ctx, `
+				SELECT id FROM konfirmasi_penjemputan WHERE request_id = $1
+			`, req.RequestID).Scan(&idKonfirmasi)
+		} else {
+			log.Printf("[Kapten] gagal insert konfirmasi_penjemputan: %v", err)
+			return response.Error(c, http.StatusInternalServerError, "gagal menyimpan serah terima")
+		}
 	}
 
 	// 3. Tautkan semua input hari ini (WIB) yang masih NULL dalam grup ini.
@@ -196,8 +233,8 @@ func (h *Handler) ConfirmPickup(c echo.Context) error {
 		SET id_ritase = $1, updated_at = NOW()
 		WHERE (id_implant = $2 OR id_seller = $3) AND jenis_ritase = $4 AND ritase_ke = $5
 		  AND id_ritase IS NULL
-		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
-	`, req.IDRitase, implantID, sellerID, req.JenisRitase, req.RitaseKe)
+		  AND (created_at + interval '7 hours')::date = $6::date
+	`, req.IDRitase, implantID, sellerID, req.JenisRitase, req.RitaseKeAsal, req.TanggalAsal)
 	if err != nil {
 		log.Printf("[Kapten] gagal link input saat confirm-pickup: %v", err)
 		return response.Error(c, http.StatusInternalServerError, "gagal menautkan input")
@@ -372,6 +409,15 @@ func (h *Handler) GetKonfirmasiPenjemputan(c echo.Context) error {
 		return response.Error(c, http.StatusBadRequest, "akun kapten tidak terkait dengan implant/seller")
 	}
 
+	wib, _ := time.LoadLocation("Asia/Jakarta")
+	if wib == nil {
+		wib = time.FixedZone("WIB", 7*60*60)
+	}
+	tanggal := strings.TrimSpace(c.QueryParam("tanggal"))
+	if _, err := time.ParseInLocation("2006-01-02", tanggal, wib); err != nil {
+		tanggal = time.Now().In(wib).Format("2006-01-02")
+	}
+
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 	defer cancel()
 
@@ -392,9 +438,9 @@ func (h *Handler) GetKonfirmasiPenjemputan(c echo.Context) error {
 		LEFT JOIN ritase r ON r.id_ritase = kp.id_ritase
 		LEFT JOIN driver d ON d.id_driver = r.id_driver
 		WHERE (kp.id_implant = $1 OR kp.id_seller = $2)
-		  AND (kp.created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+		  AND (kp.created_at + interval '7 hours')::date = $3::date
 		ORDER BY kp.created_at DESC
-	`, implantID, sellerID)
+	`, implantID, sellerID, tanggal)
 	if err != nil {
 		log.Printf("[Kapten] gagal ambil riwayat penjemputan implant %d seller %d: %v", implantID, sellerID, err)
 		return response.Error(c, http.StatusInternalServerError, "gagal mengambil riwayat")
@@ -743,4 +789,4 @@ func (h *Handler) GetKonfirmasiHistory(c echo.Context) error {
 	return response.OK(c, map[string]interface{}{"riwayat": result})
 }
 
-// parseTimeMinutes mengkonversi string jam "HH:MM:SS" atau "HH:MM" ke menit dari midnight.
+// parseTimeMinutes mengkonversi string jam "HH:MM:SS" atau "HH:MM" ke menit dari midnight.

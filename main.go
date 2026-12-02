@@ -216,7 +216,7 @@ func main() {
 	v1.GET("/driver/history-ritase/:id", handler.GetDriverHistoryDetail, authMW)
 
 	// Kapten endpoints (seller implant) — butuh JWT + role kapten
-	kaptenH.RegisterRoutes(v1, authMW)
+	kaptenH.RegisterRoutes(v1, authMW, appMiddleware.RequireRoles("kapten"))
 
 	// Muatan gudang (koor gudang) — butuh JWT + role koor_gudang/admin
 	gudangH := gudang.NewHandler(db, eventBus)
@@ -280,6 +280,7 @@ func main() {
 
 	// Admin CRUD master data + user management (hanya admin)
 	admin := v1.Group("/admin", adminMW...)
+	admin.POST("/ritase/:id/unlink-kapten", handler.AdminUnlinkRitaseKapten)
 	adminH.RegisterRoutes(admin)
 
 	// ── ROUTE AUTH WEB (login JWT + me + logout) ──

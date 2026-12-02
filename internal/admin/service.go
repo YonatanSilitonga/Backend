@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"regexp"
@@ -306,6 +307,16 @@ func validStatus(v string) string {
 	return "aktif"
 }
 
+// generateNIK membuat NIK 16 digit unik untuk Direktur yang tidak membutuhkan NIK.
+func generateNIK() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	n := binary.BigEndian.Uint64(b[:]) % 10000000000000000
+	return fmt.Sprintf("%016d", n), nil
+}
+
 func (s *Service) CreateKaryawan(ctx context.Context, r KaryawanRequest, createdBy int64) (int64, error) {
 	r.Nama = strings.TrimSpace(r.Nama)
 	if r.Nama == "" {
@@ -313,6 +324,16 @@ func (s *Service) CreateKaryawan(ctx context.Context, r KaryawanRequest, created
 	}
 	if r.Peran == "" || !peranKantor[r.Peran] {
 		return 0, fmt.Errorf("peran tidak valid")
+	}
+	if r.NIK == nil || strings.TrimSpace(*r.NIK) == "" {
+		if r.Peran != "direktur" {
+			return 0, fmt.Errorf("NIK wajib diisi")
+		}
+		nik, err := generateNIK()
+		if err != nil {
+			return 0, fmt.Errorf("gagal membuat NIK direktur")
+		}
+		r.NIK = &nik
 	}
 	r.Status = validStatus(r.Status)
 	return s.repo.CreateKaryawan(ctx, r, createdBy)

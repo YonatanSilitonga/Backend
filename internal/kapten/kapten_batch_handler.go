@@ -2,6 +2,7 @@ package kapten
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -348,7 +349,7 @@ func (h *Handler) batchTripForGroupDate(
 }
 
 // batchSisa mengambil sisa per grup satu implant (bentuk sama dengan sisa_grup).
-func (h *Handler) batchSisa(ctx context.Context, implantID, sellerID int64) []map[string]interface{} {
+func (h *Handler) batchSisa(ctx context.Context, implantID, sellerID int64, tanggal string) []map[string]interface{} {
 	sisaGrup := []map[string]interface{}{}
 	sRows, err := h.DB.Query(ctx, `
 		WITH inp AS (
@@ -365,7 +366,7 @@ func (h *Handler) batchSisa(ctx context.Context, implantID, sellerID int64) []ma
 			       COALESCE(SUM(t.awb_hv_jkt), 0) AS w_ahj, COALESCE(SUM(t.awb_hv_seg), 0) AS w_ahs, COALESCE(SUM(t.awb_hv_btn), 0) AS w_ahb
 			FROM input_kapten t
 			WHERE (t.id_implant = $1 OR t.id_seller = $2)
-			  AND (t.created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+			  AND (t.created_at + interval '7 hours')::date = $3::date
 			GROUP BY t.jenis_ritase, t.ritase_ke
 		),
 		amb AS (
@@ -382,7 +383,7 @@ func (h *Handler) batchSisa(ctx context.Context, implantID, sellerID int64) []ma
 			       COALESCE(SUM(t.awb_hv_jkt), 0) AS w_ahj, COALESCE(SUM(t.awb_hv_seg), 0) AS w_ahs, COALESCE(SUM(t.awb_hv_btn), 0) AS w_ahb
 			FROM konfirmasi_penjemputan t
 			WHERE (t.id_implant = $1 OR t.id_seller = $2)
-			  AND (t.created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
+			  AND (t.created_at + interval '7 hours')::date = $3::date
 			  AND EXISTS (
 				SELECT 1 FROM input_kapten ik
 				WHERE ik.id_ritase = t.id_ritase
@@ -416,7 +417,7 @@ func (h *Handler) batchSisa(ctx context.Context, implantID, sellerID int64) []ma
 		FROM inp i
 		FULL OUTER JOIN amb a USING (jenis_ritase, ritase_ke)
 		ORDER BY 2
-	`, implantID, sellerID)
+	`, implantID, sellerID, tanggal)
 	if err != nil {
 		return sisaGrup
 	}
@@ -504,7 +505,7 @@ func (h *Handler) GetBatchOverview(c echo.Context) error {
 			pointName = names[pointID]
 		}
 		pendingAll := h.batchPending(ctx, id, sellerID)
-		sisa := h.batchSisa(ctx, id, sellerID)
+		sisa := h.batchSisa(ctx, id, sellerID, todayStr)
 		for _, p := range pendingAll {
 			p["id_titik_implant"] = pointID
 			p["nama_titik_implant"] = pointName
@@ -807,6 +808,7 @@ type BatchConfirmRequest struct {
 	RitaseKe           int                `json:"ritase_ke"`
 	RitaseKeAsal       int                `json:"ritase_ke_asal"`
 	TanggalAsal        string             `json:"tanggal_asal"`
+	RequestID          string             `json:"request_id"`
 	IDRitase           int64              `json:"id_ritase"`
 	FotoPenjemputanURL string             `json:"foto_penjemputan_url"`
 	Catatan            string             `json:"catatan"`
@@ -834,8 +836,8 @@ func (h *Handler) PostBatchConfirmPickup(c echo.Context) error {
 	if req.RitaseKeAsal == 0 {
 		req.RitaseKeAsal = req.RitaseKe
 	}
-	if req.RitaseKeAsal < 1 || req.RitaseKeAsal != req.RitaseKe {
-		return response.Error(c, http.StatusBadRequest, "konfirmasi hanya untuk Rit asal; barang terlambat masuk Riwayat")
+	if req.RitaseKeAsal < 1 {
+		req.RitaseKeAsal = req.RitaseKe
 	}
 	if req.IDRitase <= 0 || len(req.Items) == 0 {
 		return response.Error(c, http.StatusBadRequest, "id_ritase dan items wajib diisi")
@@ -940,9 +942,9 @@ func (h *Handler) PostBatchConfirmPickup(c echo.Context) error {
 			                   AND (rs.id_implant = $1 OR rs.id_implant = $2)
 			WHERE r.id_ritase = $3
 			  AND r.status != 'selesai'
-			  AND r.jenis_ritase = $4 AND r.ritase_ke = $5
-			  AND r.tanggal = $6::date
-		`, it.IDImplant, pointID, req.IDRitase, req.JenisRitase, req.RitaseKe, req.TanggalAsal).Scan(&foundID)
+			  AND r.jenis_ritase = $4
+			  AND r.tanggal BETWEEN $5::date - 1 AND $5::date + 1
+		`, it.IDImplant, pointID, req.IDRitase, req.JenisRitase, req.TanggalAsal).Scan(&foundID)
 		if err != nil {
 			return response.Error(c, http.StatusBadRequest, "ritase tidak valid untuk salah satu implant")
 		}
@@ -959,6 +961,10 @@ func (h *Handler) PostBatchConfirmPickup(c echo.Context) error {
 		}
 
 		// 2. Catat serah terima titik ini.
+		requestID := interface{}(nil)
+		if req.RequestID != "" {
+			requestID = fmt.Sprintf("%s-%d", req.RequestID, it.IDImplant)
+		}
 		var idKonfirmasi int64
 		err = tx.QueryRow(ctx, `
 			INSERT INTO konfirmasi_penjemputan (
@@ -969,12 +975,14 @@ func (h *Handler) PostBatchConfirmPickup(c echo.Context) error {
 				koli_hv_jkt, koli_hv_seg, koli_hv_btn,
 				ecer_hv_jkt, ecer_hv_seg, ecer_hv_btn,
 				awb_hv_jkt, awb_hv_seg, awb_hv_btn,
-				foto_penjemputan_url, catatan, id_titik_implant
+				foto_penjemputan_url, catatan, id_titik_implant, request_id
 			) VALUES (
 				$1, $2, $3, $4, $5, $6,
 				$7, $8, $9, $10, $11, $12, $13, $14, $15,
-				$16, $17, $18, $19, $20, $21, $22, $23, $24, $25
-			) RETURNING id
+				$16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26
+			)
+			ON CONFLICT (request_id) WHERE request_id IS NOT NULL DO NOTHING
+			RETURNING id
 		`, req.IDRitase, colSeller, it.IDImplant, kaptenUID, req.JenisRitase, req.RitaseKeAsal,
 			it.DiambilAWB,
 			it.DiambilKoliJKT, it.DiambilKoliSEG, it.DiambilKoliBTN,
@@ -982,11 +990,17 @@ func (h *Handler) PostBatchConfirmPickup(c echo.Context) error {
 			it.DiambilKoliHVJKT, it.DiambilKoliHVSEG, it.DiambilKoliHVBTN,
 			it.DiambilEcerHVJKT, it.DiambilEcerHVSEG, it.DiambilEcerHVBTN,
 			it.DiambilAwbHVJKT, it.DiambilAwbHVSEG, it.DiambilAwbHVBTN,
-			fotoURL, req.Catatan, pointID,
+			fotoURL, req.Catatan, pointID, requestID,
 		).Scan(&idKonfirmasi)
 		if err != nil {
-			log.Printf("[Kapten] gagal insert batch konfirmasi implant %d: %v", it.IDImplant, err)
-			return response.Error(c, http.StatusInternalServerError, "gagal menyimpan serah terima")
+			if req.RequestID != "" && errors.Is(err, pgx.ErrNoRows) {
+				_ = tx.QueryRow(ctx, `
+					SELECT id FROM konfirmasi_penjemputan WHERE request_id = $1
+				`, requestID).Scan(&idKonfirmasi)
+			} else {
+				log.Printf("[Kapten] gagal insert batch konfirmasi implant %d: %v", it.IDImplant, err)
+				return response.Error(c, http.StatusInternalServerError, "gagal menyimpan serah terima")
+			}
 		}
 
 		// 3. Tautkan input NULL grup asal.
@@ -1018,7 +1032,7 @@ func (h *Handler) PostBatchConfirmPickup(c echo.Context) error {
 	for i := range req.Items {
 		id := req.Items[i].IDImplant
 		var sisaGroup map[string]interface{}
-		for _, s := range h.batchSisa(ctxSisa, id, sellerIDs[id]) {
+		for _, s := range h.batchSisa(ctxSisa, id, sellerIDs[id], req.TanggalAsal) {
 			if s["jenis_ritase"] == req.JenisRitase && s["ritase_ke"] == req.RitaseKeAsal {
 				sisaGroup = s
 				break

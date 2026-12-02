@@ -19,8 +19,8 @@ func NewHandler(db *pgxpool.Pool, bus *eventbus.Bus, jwtMgr *appJWT.Manager) *Ha
 }
 
 // RegisterRoutes memasang route kapten di grup /api/v1.
-func (h *Handler) RegisterRoutes(g *echo.Group, authMW echo.MiddlewareFunc) {
-	kapten := g.Group("/kapten", authMW)
+func (h *Handler) RegisterRoutes(g *echo.Group, mw ...echo.MiddlewareFunc) {
+	kapten := g.Group("/kapten", mw...)
 	kapten.GET("/my-seller-ritase", h.GetMySellerRitase)
 	kapten.POST("/cargo-input", h.PostCargoInput)
 	kapten.GET("/cargo-inputs", h.GetCargoInputs)

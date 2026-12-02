@@ -41,6 +41,22 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 			FROM ritase_event
 			WHERE status IN ('Bongkar Muat Barang', 'Muat Barang')
 			GROUP BY id_ritase
+		),
+		konfirmasi AS (
+			SELECT id_ritase,
+			       COALESCE(SUM(jumlah_awb), 0)::int AS awb,
+			       COALESCE(SUM(COALESCE(koli_jkt, 0)), 0)::int AS koli_jkt,
+			       COALESCE(SUM(COALESCE(koli_seg, 0)), 0)::int AS koli_seg,
+			       COALESCE(SUM(COALESCE(koli_btn, 0)), 0)::int AS koli_btn,
+			       COALESCE(SUM(COALESCE(ecer_jkt, 0)), 0)::int AS ecer_jkt,
+			       COALESCE(SUM(COALESCE(ecer_seg, 0)), 0)::int AS ecer_seg,
+			       COALESCE(SUM(COALESCE(ecer_btn, 0)), 0)::int AS ecer_btn,
+			       COALESCE(SUM(COALESCE(koli_hv_jkt, 0) + COALESCE(ecer_hv_jkt, 0) + COALESCE(awb_hv_jkt, 0)), 0)::int AS hv_jkt,
+			       COALESCE(SUM(COALESCE(koli_hv_seg, 0) + COALESCE(ecer_hv_seg, 0) + COALESCE(awb_hv_seg, 0)), 0)::int AS hv_seg,
+			       COALESCE(SUM(COALESCE(koli_hv_btn, 0) + COALESCE(ecer_hv_btn, 0) + COALESCE(awb_hv_btn, 0)), 0)::int AS hv_btn,
+			       COUNT(*)::int AS konfirmasi_count
+			FROM konfirmasi_penjemputan
+			GROUP BY id_ritase
 		)
 		SELECT 
 			r.id_ritase, r.kode_ritase, TO_CHAR(r.tanggal, 'YYYY-MM-DD') AS tanggal,
@@ -53,6 +69,25 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 			COALESCE(TO_CHAR((SELECT MIN(e.created_at) + interval '7 hours' FROM ritase_event e WHERE e.id_ritase = r.id_ritase), 'HH24:MI'), ''),
 			COALESCE(TO_CHAR((SELECT MAX(e.created_at) + interval '7 hours' FROM ritase_event e WHERE e.id_ritase = r.id_ritase AND e.status = 'Selesai'), 'HH24:MI'), ''),
 			COALESCE(m.koli, 0), COALESCE(m.ecer, 0), COALESCE(m.hv, 0),
+			COALESCE(kp.awb, 0), COALESCE(r.total_awb, 0),
+			COALESCE(gl.gateway, '') AS gateway_akhir,
+			COALESCE(fdp.nama_drop_point, '') AS gateway_akhir_nama,
+			(COALESCE(kp.konfirmasi_count, 0) > 0) AS has_konfirmasi,
+			CASE COALESCE(gl.gateway, '')
+				WHEN 'JKT' THEN COALESCE(kp.koli_jkt, 0)
+				WHEN 'SEG' THEN COALESCE(kp.koli_seg, 0) + COALESCE(kp.koli_btn, 0)
+				ELSE 0
+			END AS koli_gateway_akhir,
+			CASE COALESCE(gl.gateway, '')
+				WHEN 'JKT' THEN COALESCE(kp.ecer_jkt, 0)
+				WHEN 'SEG' THEN COALESCE(kp.ecer_seg, 0) + COALESCE(kp.ecer_btn, 0)
+				ELSE 0
+			END AS ecer_gateway_akhir,
+			CASE COALESCE(gl.gateway, '')
+				WHEN 'JKT' THEN COALESCE(kp.hv_jkt, 0)
+				WHEN 'SEG' THEN COALESCE(kp.hv_seg, 0) + COALESCE(kp.hv_btn, 0)
+				ELSE 0
+			END AS hv_gateway_akhir,
 			COALESCE(r.created_at::text, ''), COALESCE(r.updated_at::text, ''),
 			COALESCE(u1.username, '') AS created_by_name,
 			COALESCE(u2.username, '') AS updated_by_name
@@ -61,6 +96,29 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 		LEFT JOIN kendaraan k ON k.id_kendaraan = r.id_kendaraan
 		LEFT JOIN drop_point dp ON dp.id_drop_point = r.id_drop_point
 		LEFT JOIN muatan m ON m.id_ritase = r.id_ritase
+		LEFT JOIN konfirmasi kp ON kp.id_ritase = r.id_ritase
+		LEFT JOIN LATERAL (
+			SELECT COALESCE(
+				r.id_drop_point,
+				(SELECT rs.id_drop_point
+				 FROM ritase_stop rs
+				 WHERE rs.id_ritase = r.id_ritase AND rs.id_drop_point IS NOT NULL
+				 ORDER BY rs.urutan DESC
+				 LIMIT 1)
+			) AS id_drop_point
+		) gwp ON true
+		LEFT JOIN drop_point fdp ON fdp.id_drop_point = gwp.id_drop_point
+		LEFT JOIN LATERAL (
+			SELECT CASE
+				WHEN POSITION('jkt' IN LOWER(COALESCE(fdp.kode_dp, ''))) > 0
+				  OR POSITION('jkt' IN LOWER(COALESCE(fdp.nama_drop_point, ''))) > 0 THEN 'JKT'
+				WHEN POSITION('seg' IN LOWER(COALESCE(fdp.kode_dp, ''))) > 0
+				  OR POSITION('seg' IN LOWER(COALESCE(fdp.nama_drop_point, ''))) > 0
+				  OR POSITION('btn' IN LOWER(COALESCE(fdp.kode_dp, ''))) > 0
+				  OR POSITION('btn' IN LOWER(COALESCE(fdp.nama_drop_point, ''))) > 0 THEN 'SEG'
+				ELSE ''
+			END AS gateway
+		) gl ON true
 		LEFT JOIN users u1 ON u1.id_user = r.created_by
 		LEFT JOIN users u2 ON u2.id_user = r.updated_by
 		WHERE r.tanggal = $1::date
@@ -80,11 +138,14 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 		var ritaseKe int
 		var jamMulai, jamSelesai *string
 		var jamBerangkat, jamTiba *string
-		var totalKoli, totalEcer, totalHV int
+		var totalKoli, totalEcer, totalHV, totalAWB, totalAWBRencana int
+		var gatewayAkhir, gatewayAkhirNama string
+		var hasKonfirmasi bool
+		var koliGatewayAkhir, ecerGatewayAkhir, hvGatewayAkhir int
 		var createdAt, updatedAt *string
 		var createdByName, updatedByName string
 
-		if err := rows.Scan(&idRitase, &kodeRitase, &tanggal, &idDriver, &namaDriver, &jabatanDriver, &idKendaraan, &nopol, &idDropPoint, &namaDropPoint, &ritaseKe, &status, &jenisRitase, &jamMulai, &jamSelesai, &jamBerangkat, &jamTiba, &totalKoli, &totalEcer, &totalHV, &createdAt, &updatedAt, &createdByName, &updatedByName); err != nil {
+		if err := rows.Scan(&idRitase, &kodeRitase, &tanggal, &idDriver, &namaDriver, &jabatanDriver, &idKendaraan, &nopol, &idDropPoint, &namaDropPoint, &ritaseKe, &status, &jenisRitase, &jamMulai, &jamSelesai, &jamBerangkat, &jamTiba, &totalKoli, &totalEcer, &totalHV, &totalAWB, &totalAWBRencana, &gatewayAkhir, &gatewayAkhirNama, &hasKonfirmasi, &koliGatewayAkhir, &ecerGatewayAkhir, &hvGatewayAkhir, &createdAt, &updatedAt, &createdByName, &updatedByName); err != nil {
 			continue
 		}
 
@@ -177,31 +238,39 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 		}
 
 		result = append(result, map[string]interface{}{
-			"id_ritase":        idRitase,
-			"kode_ritase":      kodeRitase,
-			"tanggal":          tanggal,
-			"id_driver":        idDriver,
-			"nama_driver":      namaDriver,
-			"jabatan_driver":   jabatanDriver,
-			"id_kendaraan":     idKendaraan,
-			"nopol":            nopol,
-			"id_drop_point":    idDropPoint,
-			"nama_drop_point":  namaDropPoint,
-			"ritase_ke":        ritaseKe,
-			"status":           status,
-			"jenis_ritase":     jenisRitase,
-			"jam_mulai":        jamMulai,
-			"jam_selesai":      jamSelesai,
-			"jam_berangkat":    jamBerangkat,
-			"jam_tiba":         jamTiba,
-			"total_koli":       totalKoli,
-			"total_eceran":     totalEcer,
-			"total_high_value": totalHV,
-			"created_at":       createdAt,
-			"updated_at":       updatedAt,
-			"created_by_name":  createdByName,
-			"updated_by_name":  updatedByName,
-			"stops":            stops,
+			"id_ritase":          idRitase,
+			"kode_ritase":        kodeRitase,
+			"tanggal":            tanggal,
+			"id_driver":          idDriver,
+			"nama_driver":        namaDriver,
+			"jabatan_driver":     jabatanDriver,
+			"id_kendaraan":       idKendaraan,
+			"nopol":              nopol,
+			"id_drop_point":      idDropPoint,
+			"nama_drop_point":    namaDropPoint,
+			"ritase_ke":          ritaseKe,
+			"status":             status,
+			"jenis_ritase":       jenisRitase,
+			"jam_mulai":          jamMulai,
+			"jam_selesai":        jamSelesai,
+			"jam_berangkat":      jamBerangkat,
+			"jam_tiba":           jamTiba,
+			"total_koli":         totalKoli,
+			"total_eceran":       totalEcer,
+			"total_high_value":   totalHV,
+			"total_awb":          totalAWB,
+			"total_awb_rencana":  totalAWBRencana,
+			"gateway_akhir":      gatewayAkhir,
+			"gateway_akhir_nama": gatewayAkhirNama,
+			"has_konfirmasi":     hasKonfirmasi,
+			"koli_gateway_akhir": koliGatewayAkhir,
+			"ecer_gateway_akhir": ecerGatewayAkhir,
+			"hv_gateway_akhir":   hvGatewayAkhir,
+			"created_at":         createdAt,
+			"updated_at":         updatedAt,
+			"created_by_name":    createdByName,
+			"updated_by_name":    updatedByName,
+			"stops":              stops,
 		})
 	}
 
@@ -219,7 +288,7 @@ func (h *APIHandler) AdminDeleteRitase(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 5*time.Second)
 	defer cancel()
 
-	// ── Cek status ritase ──
+	// â”€â”€ Cek status ritase â”€â”€
 	var delStatus string
 	err = h.DB.QueryRow(ctx, "SELECT status FROM ritase WHERE id_ritase = $1", idRitase).Scan(&delStatus)
 	if err != nil {
@@ -241,7 +310,7 @@ func (h *APIHandler) AdminDeleteRitase(c echo.Context) error {
 		}
 	}
 
-	// ── Opsi A (preserve data): tolak hapus jika masih ada data anak ──
+	// â”€â”€ Opsi A (preserve data): tolak hapus jika masih ada data anak â”€â”€
 	// input_kapten.id_ritase terisi lewat konfirmasi manual kapten dan dijaga
 	// FK RESTRICT (input_kapten_id_ritase_fkey). Jangan CASCADE agar bukti
 	// muatan kapten tidak ikut hilang.
@@ -293,6 +362,49 @@ func (h *APIHandler) AdminDeleteRitase(c echo.Context) error {
 
 	return response.OK(c, map[string]interface{}{
 		"message": "Ritase berhasil dihapus",
+	})
+}
+
+// AdminUnlinkRitaseKapten melepaskan data kapten dari sebuah ritase,
+// sehingga ritase bisa dihapus tanpa menghapus bukti input kapten.
+func (h *APIHandler) AdminUnlinkRitaseKapten(c echo.Context) error {
+	idRitase, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || idRitase == 0 {
+		return response.Error(c, http.StatusBadRequest, "ID ritase tidak valid")
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+	defer cancel()
+
+	tx, err := h.DB.Begin(ctx)
+	if err != nil {
+		return response.Error(c, http.StatusInternalServerError, "Gagal memulai transaksi")
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err = tx.Exec(ctx, `
+		UPDATE input_kapten SET id_ritase = NULL, updated_at = NOW()
+		WHERE id_ritase = $1
+	`, idRitase); err != nil {
+		return response.Error(c, http.StatusInternalServerError, "Gagal melepaskan input kapten")
+	}
+	if _, err = tx.Exec(ctx, `
+		DELETE FROM konfirmasi_penjemputan WHERE id_ritase = $1
+	`, idRitase); err != nil {
+		return response.Error(c, http.StatusInternalServerError, "Gagal menghapus konfirmasi penjemputan")
+	}
+	if _, err = tx.Exec(ctx, `
+		UPDATE armada_tracking SET id_ritase = NULL WHERE id_ritase = $1
+	`, idRitase); err != nil {
+		return response.Error(c, http.StatusInternalServerError, "Gagal melepaskan tracking")
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return response.Error(c, http.StatusInternalServerError, "Gagal menyimpan pelepasan data")
+	}
+
+	h.bus.Publish("force_refresh", "admin_unlink_kapten")
+	return response.OK(c, map[string]interface{}{
+		"message": "Data kapten berhasil dilepaskan dari ritase",
 	})
 }
 
@@ -353,7 +465,7 @@ func (h *APIHandler) AdminUpdateRitase(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 	defer cancel()
 
-	// ── Cek status ritase ──
+	// â”€â”€ Cek status ritase â”€â”€
 	var currentStatus string
 	var currentIDDriver, currentIDKendaraan int64
 	var currentRitaseKe int
@@ -403,7 +515,7 @@ func (h *APIHandler) AdminUpdateRitase(c echo.Context) error {
 		_, _ = h.DB.Exec(ctx, "UPDATE armada_tracking SET id_ritase = NULL WHERE id_ritase = $1", idRitase)
 	}
 
-	// ── Validasi status driver harus aktif (jika driver diganti) ──
+	// â”€â”€ Validasi status driver harus aktif (jika driver diganti) â”€â”€
 	if req.IDDriver != 0 && req.IDDriver != currentIDDriver {
 		var driverStatus string
 		err := h.DB.QueryRow(ctx, "SELECT COALESCE(status_driver, 'on_duty') FROM driver WHERE id_driver = $1", req.IDDriver).Scan(&driverStatus)
@@ -415,7 +527,7 @@ func (h *APIHandler) AdminUpdateRitase(c echo.Context) error {
 		}
 	}
 
-	// ── Validasi status kendaraan harus tersedia (jika kendaraan diganti) ──
+	// â”€â”€ Validasi status kendaraan harus tersedia (jika kendaraan diganti) â”€â”€
 	if req.IDKendaraan != 0 && req.IDKendaraan != currentIDKendaraan {
 		var vehicleStatus string
 		err := h.DB.QueryRow(ctx, "SELECT COALESCE(status_kendaraan, 'available') FROM kendaraan WHERE id_kendaraan = $1", req.IDKendaraan).Scan(&vehicleStatus)
@@ -436,14 +548,14 @@ func (h *APIHandler) AdminUpdateRitase(c echo.Context) error {
 	// Prioritas: jam_mulai/jam_selesai explicit > auto dari ambilJadwal > keep existing
 	var jamMulai, jamSelesai interface{}
 	if req.JamMulai != "" && req.JamSelesai != "" {
-		// Frontend kirim jam manual → pakai langsung
+		// Frontend kirim jam manual â†’ pakai langsung
 		jamMulai = req.JamMulai
 		jamSelesai = req.JamSelesai
 	} else if req.JenisRitase != "" && req.RitaseKe != 0 {
-		// Frontend gak kirim jam tapi kirim jenis_ritase+ritase_ke → hitung otomatis
+		// Frontend gak kirim jam tapi kirim jenis_ritase+ritase_ke â†’ hitung otomatis
 		jamMulai, jamSelesai = h.ambilJadwalDB(ctx, req.JenisRitase, req.RitaseKe)
 	}
-	// else: both nil → COALESCE di SQL tetap pertahankan nilai lama
+	// else: both nil â†’ COALESCE di SQL tetap pertahankan nilai lama
 
 	// Extract user ID for audit
 	userID, _ = c.Get(middleware.CtxUserID).(int64)
@@ -537,7 +649,7 @@ func (h *APIHandler) AdminCreateRitase(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 	defer cancel()
 
-	// ── Validasi status driver harus aktif ──
+	// â”€â”€ Validasi status driver harus aktif â”€â”€
 	var driverStatus string
 	err := h.DB.QueryRow(ctx, "SELECT COALESCE(status_driver, 'on_duty') FROM driver WHERE id_driver = $1", req.IDDriver).Scan(&driverStatus)
 	if err != nil {
@@ -547,7 +659,7 @@ func (h *APIHandler) AdminCreateRitase(c echo.Context) error {
 		return response.Error(c, http.StatusBadRequest, fmt.Sprintf("Driver sedang tidak aktif (status: %s). Hanya driver aktif yang bisa ditugaskan.", driverStatus))
 	}
 
-	// ── Validasi status kendaraan harus tersedia ──
+	// â”€â”€ Validasi status kendaraan harus tersedia â”€â”€
 	var vehicleStatus string
 	err = h.DB.QueryRow(ctx, "SELECT COALESCE(status_kendaraan, 'available') FROM kendaraan WHERE id_kendaraan = $1", req.IDKendaraan).Scan(&vehicleStatus)
 	if err != nil {
@@ -557,7 +669,7 @@ func (h *APIHandler) AdminCreateRitase(c echo.Context) error {
 		return response.Error(c, http.StatusBadRequest, fmt.Sprintf("Kendaraan sedang tidak tersedia (status: %s). Hanya kendaraan available yang bisa ditugaskan.", vehicleStatus))
 	}
 
-	// ── Validasi duplikat: driver tidak boleh punya ritase ke-X di tanggal yang sama ──
+	// â”€â”€ Validasi duplikat: driver tidak boleh punya ritase ke-X di tanggal yang sama â”€â”€
 	var existingCount int
 	_ = h.DB.QueryRow(ctx, `
 		SELECT COUNT(*) FROM ritase
@@ -672,7 +784,7 @@ func (h *APIHandler) AdminCreateRitase(c echo.Context) error {
 	})
 }
 
-// validKolom cek nama kolom lokasi di ritase_stop (whitelist — hindari SQL injection).
+// validKolom cek nama kolom lokasi di ritase_stop (whitelist â€” hindari SQL injection).
 func validKolom(k string) bool {
 	switch k {
 	case "id_seller", "id_implant", "id_drop_point", "id_gudang":
@@ -681,7 +793,7 @@ func validKolom(k string) bool {
 	return false
 }
 
-// lokasiKolom memetakan jenis_stop → kolom id lokasi di tabel ritase_stop.
+// lokasiKolom memetakan jenis_stop â†’ kolom id lokasi di tabel ritase_stop.
 func lokasiKolom(jenis string) (string, error) {
 	switch jenis {
 	case "gudang":
@@ -749,7 +861,7 @@ func (h *APIHandler) AdminGetMasterOptions(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 	defer cancel()
 
-	// 1. Drivers (hanya aktif — filter nonaktif di backend)
+	// 1. Drivers (hanya aktif â€” filter nonaktif di backend)
 	drivers := make([]map[string]interface{}, 0)
 	dRows, _ := h.DB.Query(ctx, "SELECT id_driver, nama_driver, COALESCE(jabatan, 'TRANSPORTER'), COALESCE(status_driver, 'on_duty') FROM driver WHERE LOWER(COALESCE(status_driver, 'on_duty')) != 'nonaktif' ORDER BY id_driver ASC")
 	if dRows != nil {
@@ -791,7 +903,7 @@ func (h *APIHandler) AdminGetMasterOptions(c echo.Context) error {
 		dpRows.Close()
 	}
 
-	// 4. Sellers (hanya aktif — seller pindahan implant sudah nonaktif/dihapus)
+	// 4. Sellers (hanya aktif â€” seller pindahan implant sudah nonaktif/dihapus)
 	sellers := make([]map[string]interface{}, 0)
 	sRows, _ := h.DB.Query(ctx, "SELECT id_seller, nama_seller, kode_seller FROM seller WHERE status = 'aktif' AND COALESCE(is_dropper, FALSE) = FALSE ORDER BY id_seller ASC")
 	if sRows != nil {
@@ -865,7 +977,7 @@ func (h *APIHandler) AdminGetMasterOptions(c echo.Context) error {
 		gRows.Close()
 	}
 
-	// 6. Driver Jenis (mapping driver → jenis ritase per ritase_ke)
+	// 6. Driver Jenis (mapping driver â†’ jenis ritase per ritase_ke)
 	driverJenis := make([]map[string]interface{}, 0)
 	djRows, _ := h.DB.Query(ctx, "SELECT id_driver, ritase_ke, jenis FROM driver_ritase_jenis ORDER BY id_driver, ritase_ke")
 	if djRows != nil {

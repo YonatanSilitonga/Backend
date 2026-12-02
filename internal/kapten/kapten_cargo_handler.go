@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,14 @@ import (
 	"backend/internal/pkg/response"
 	"backend/internal/pkg/timeutil"
 )
+
+func peranDariContext(c echo.Context) (string, bool) {
+	peran, _ := c.Get(appMiddleware.CtxRole).(string)
+	if peran == "" {
+		return "", false
+	}
+	return peran, true
+}
 
 func (h *Handler) lokasiKapten(ctx context.Context, c echo.Context) (implantID, sellerID int64) {
 	implantID, _ = c.Get(appMiddleware.CtxImplantID).(int64)
@@ -87,23 +96,36 @@ func (h *Handler) GetMySellerRitase(c echo.Context) error {
 	if wib == nil {
 		wib = time.FixedZone("WIB", 7*60*60)
 	}
-	hariIni := time.Now().In(wib).Format("2006-01-02")
+	sekarang := time.Now().In(wib)
+	kemarin := sekarang.AddDate(0, 0, -1).Format("2006-01-02")
+	besok := sekarang.AddDate(0, 0, 1).Format("2006-01-02")
+
+	userID, _ := c.Get(appMiddleware.CtxUserID).(int64)
+	pointID := implantID
+	if userID > 0 && implantID > 0 {
+		pointID, _ = h.implantPointForUser(ctx0, h.DB, userID, implantID)
+	}
+	if pointID == 0 {
+		pointID = implantID
+	}
 
 	rows, err := h.DB.Query(ctx, `
 		SELECT r.id_ritase, r.kode_ritase, r.ritase_ke, r.status,
+		       TO_CHAR(r.tanggal, 'YYYY-MM-DD'),
 		       r.jam_mulai, r.jam_selesai, r.jenis_ritase,
 		       COALESCE(r.total_koli, 0), COALESCE(r.total_awb, 0),
 		       COALESCE(d.nama_driver, 'Driver'), COALESCE(k.plat_nomor, '-'),
 		       rs.id_stop, rs.urutan,
 		       COALESCE(rs.foto_manifest_url, '')
 		FROM ritase r
-		JOIN ritase_stop rs ON rs.id_ritase = r.id_ritase AND (rs.id_implant = $1 OR rs.id_seller = $2)
+		JOIN ritase_stop rs ON rs.id_ritase = r.id_ritase
+		                    AND (rs.id_implant IN ($1, $2) OR rs.id_seller = $3)
 		JOIN driver d ON d.id_driver = r.id_driver
 		JOIN kendaraan k ON k.id_kendaraan = r.id_kendaraan
-		WHERE r.tanggal = $3
+		WHERE r.tanggal BETWEEN $4::date AND $5::date
 		  AND r.status != 'selesai'
 		ORDER BY r.ritase_ke ASC, rs.urutan ASC
-	`, implantID, sellerID, hariIni)
+	`, implantID, pointID, sellerID, kemarin, besok)
 	if err != nil {
 		log.Printf("[Kapten] gagal ambil ritase lokasi implant %d seller %d: %v", implantID, sellerID, err)
 		return response.Error(c, http.StatusInternalServerError, "gagal mengambil data ritase")
@@ -117,6 +139,7 @@ func (h *Handler) GetMySellerRitase(c echo.Context) error {
 			kodeRitase   string
 			ritaseKe     int
 			status       string
+			tanggal      string
 			jamMulai     *string
 			jamSelesai   *string
 			jenisRitase  *string
@@ -129,7 +152,7 @@ func (h *Handler) GetMySellerRitase(c echo.Context) error {
 			fotoManifest string
 		)
 		if err := rows.Scan(&idRitase, &kodeRitase, &ritaseKe, &status,
-			&jamMulai, &jamSelesai, &jenisRitase,
+			&tanggal, &jamMulai, &jamSelesai, &jenisRitase,
 			&totalKoli, &totalAWB,
 			&namaDriver, &platNomor,
 			&idStop, &urutan, &fotoManifest); err != nil {
@@ -143,6 +166,7 @@ func (h *Handler) GetMySellerRitase(c echo.Context) error {
 			"kode_ritase":   kodeRitase,
 			"ritase_ke":     ritaseKe,
 			"status":        status,
+			"tanggal":       tanggal,
 			"jam_mulai":     jamMulai,
 			"jam_selesai":   jamSelesai,
 			"jenis_ritase":  jenisRitase,
@@ -928,6 +952,15 @@ func (h *Handler) GetTodayCargo(c echo.Context) error {
 		ritaseKe = 1
 	}
 
+	wib, _ := time.LoadLocation("Asia/Jakarta")
+	if wib == nil {
+		wib = time.FixedZone("WIB", 7*60*60)
+	}
+	tanggal := strings.TrimSpace(c.QueryParam("tanggal"))
+	if _, err := time.ParseInLocation("2006-01-02", tanggal, wib); err != nil {
+		tanggal = time.Now().In(wib).Format("2006-01-02")
+	}
+
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 5*time.Second)
 	defer cancel()
 
@@ -950,16 +983,16 @@ func (h *Handler) GetTodayCargo(c echo.Context) error {
 		       COALESCE(SUM(awb_hv_jkt), 0), COALESCE(SUM(awb_hv_seg), 0), COALESCE(SUM(awb_hv_btn), 0),
 		       COALESCE((SELECT foto_manifest_url FROM input_kapten
 		                 WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
-		                   AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date AND foto_manifest_url IS NOT NULL
+		                   AND (created_at + interval '7 hours')::date = $5::date AND foto_manifest_url IS NOT NULL
 		                 ORDER BY id DESC LIMIT 1), ''),
 		       COALESCE((SELECT catatan FROM input_kapten
 		                 WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
-		                   AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date AND catatan IS NOT NULL AND catatan != ''
+		                   AND (created_at + interval '7 hours')::date = $5::date AND catatan IS NOT NULL AND catatan != ''
 		                 ORDER BY id DESC LIMIT 1), '')
 		FROM input_kapten
 		WHERE (id_implant = $1 OR id_seller = $2) AND jenis_ritase = $3 AND ritase_ke = $4
-		  AND (created_at + interval '7 hours')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
-	`, implantID, sellerID, jenisRitase, ritaseKe).Scan(&awb, &koliJkt, &koliSeg, &koliBtn,
+		  AND (created_at + interval '7 hours')::date = $5::date
+	`, implantID, sellerID, jenisRitase, ritaseKe, tanggal).Scan(&awb, &koliJkt, &koliSeg, &koliBtn,
 		&ecerJkt, &ecerSeg, &ecerBtn,
 		&koliHvJkt, &koliHvSeg, &koliHvBtn,
 		&ecerHvJkt, &ecerHvSeg, &ecerHvBtn,
@@ -1132,8 +1165,13 @@ func (h *Handler) SelectSeller(c echo.Context) error {
 		return response.Error(c, http.StatusForbidden, "anda tidak memiliki akses ke seller ini")
 	}
 
+	peran, ok := peranDariContext(c)
+	if !ok || peran != "kapten" {
+		return response.Error(c, http.StatusForbidden, "akses hanya untuk kapten")
+	}
+
 	// Generate JWT baru dengan seller_id yang dipilih
-	token, err := h.jwt.Generate(userID, username, "kapten", 0, req.SellerID)
+	token, err := h.jwt.Generate(userID, username, peran, 0, req.SellerID)
 	if err != nil {
 		log.Printf("[Kapten] gagal generate token untuk user %d: %v", userID, err)
 		return response.Error(c, http.StatusInternalServerError, "gagal membuat token")
@@ -1185,8 +1223,13 @@ func (h *Handler) SelectImplant(c echo.Context) error {
 		JOIN implant i ON i.kode_implant = s.kode_seller
 		WHERE i.id_implant = $1`, req.ImplantID).Scan(&sellerID)
 
+	peran, ok := peranDariContext(c)
+	if !ok || peran != "kapten" {
+		return response.Error(c, http.StatusForbidden, "akses hanya untuk kapten")
+	}
+
 	// Generate JWT baru dengan id_implant (+id_seller padanan) yang dipilih
-	token, err := h.jwt.Generate(userID, username, "kapten", 0, sellerID, req.ImplantID)
+	token, err := h.jwt.Generate(userID, username, peran, 0, sellerID, req.ImplantID)
 	if err != nil {
 		log.Printf("[Kapten] gagal generate token implant untuk user %d: %v", userID, err)
 		return response.Error(c, http.StatusInternalServerError, "gagal membuat token")
