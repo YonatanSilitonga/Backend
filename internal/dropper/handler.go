@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ func (h *Handler) RegisterRoutes(g *echo.Group, authMW, roleMW echo.MiddlewareFu
 	dg := g.Group("/dropper", authMW, roleMW)
 	dg.POST("/input", h.PostInput)
 	dg.GET("/entries", h.GetEntries)
+	dg.DELETE("/entries/:id", h.DeleteEntry)
 }
 
 type InputItem struct {
@@ -42,6 +44,7 @@ type InputItem struct {
 
 type InputRequest struct {
 	JenisRitase string      `json:"jenis_ritase"`
+	Tanggal     string      `json:"tanggal"`
 	Items       []InputItem `json:"items"`
 }
 
@@ -75,6 +78,18 @@ func (h *Handler) PostInput(c echo.Context) error {
 	}
 	if len(req.Items) == 0 {
 		return response.Error(c, http.StatusBadRequest, "minimal satu seller dropper harus diisi")
+	}
+
+	today := timeutil.NowWIB().Format("2006-01-02")
+	tanggal := strings.TrimSpace(req.Tanggal)
+	if tanggal == "" {
+		tanggal = today
+	}
+	if _, err := time.Parse("2006-01-02", tanggal); err != nil {
+		return response.Error(c, http.StatusBadRequest, "format tanggal harus YYYY-MM-DD")
+	}
+	if tanggal > today {
+		return response.Error(c, http.StatusBadRequest, "tanggal input tidak boleh melebihi hari ini")
 	}
 
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
@@ -122,9 +137,9 @@ func (h *Handler) PostInput(c echo.Context) error {
 			INSERT INTO dropper_input
 				(id_seller, nama_seller, jenis_ritase, ritase_ke, jumlah_awb, jumlah_awb_hv, catatan, tanggal, id_user)
 			VALUES
-				($1, $2, $3, $4, $5, $6, NULLIF($7, ''), (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::DATE, $8)
+				($1, $2, $3, $4, $5, $6, NULLIF($7, ''), $8::date, $9)
 			RETURNING id
-		`, item.IDSeller, nama, req.JenisRitase, item.RitaseKe, item.JumlahAWB, item.JumlahAWBHV, catatan, userID).Scan(&id)
+		`, item.IDSeller, nama, req.JenisRitase, item.RitaseKe, item.JumlahAWB, item.JumlahAWBHV, catatan, tanggal, userID).Scan(&id)
 		if err != nil {
 			return response.Error(c, http.StatusInternalServerError, "gagal menyimpan input dropper")
 		}
@@ -191,4 +206,28 @@ func (h *Handler) GetEntries(c echo.Context) error {
 	}
 
 	return response.OK(c, items)
+}
+
+// DeleteEntry menangani DELETE /dropper/entries/:id.
+func (h *Handler) DeleteEntry(c echo.Context) error {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return response.Error(c, http.StatusBadRequest, "id input tidak valid")
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+	defer cancel()
+
+	tag, err := h.DB.Exec(ctx, `DELETE FROM dropper_input WHERE id = $1`, id)
+	if err != nil {
+		return response.Error(c, http.StatusInternalServerError, "gagal menghapus input dropper")
+	}
+	if tag.RowsAffected() == 0 {
+		return response.Error(c, http.StatusNotFound, "input dropper tidak ditemukan")
+	}
+
+	return response.OK(c, map[string]any{
+		"id":      id,
+		"deleted": true,
+	})
 }
