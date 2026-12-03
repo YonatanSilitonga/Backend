@@ -288,6 +288,7 @@ func main() {
 
 	// ── ROUTE WEB: ARMADA + DASHBOARD (butuh token JWT) ──
 	armadaH.RegisterRoutes(v1, authMW)
+	armadaH.RegisterDeveloperRoutes(v1, authMW, appMiddleware.RequireRoles("developer"))
 	dashH.RegisterRoutes(v1, authMW)
 
 	// ── REALTIME SSE (butuh token JWT) ──
