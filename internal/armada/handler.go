@@ -393,6 +393,60 @@ func (h *Handler) GetDriverPickupHistory(c echo.Context) error {
 	return response.OK(c, logs)
 }
 
+// ForceFinishDriverPickup menangani POST /armada/pickup/:id/force-finish (khusus developer).
+func (h *Handler) ForceFinishDriverPickup(c echo.Context) error {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id < 0 {
+		return response.Error(c, http.StatusBadRequest, "id user tidak valid")
+	}
+	var req struct {
+		NamaDriver string `json:"nama_driver"`
+		PlatNomor  string `json:"plat_nomor"`
+		Catatan    string `json:"catatan"`
+	}
+	_ = c.Bind(&req)
+	username, _ := c.Get(appMiddleware.CtxUsername).(string)
+	if username == "" {
+		username = "developer"
+	}
+	if err := h.svc.ForceFinishDriverPickup(c.Request().Context(), id, req.NamaDriver, req.PlatNomor, req.Catatan, username); err != nil {
+		return response.Error(c, http.StatusBadRequest, err.Error())
+	}
+	if h.bus != nil {
+		h.bus.Publish("force_refresh", "driver_pickup_update")
+	}
+	return response.OK(c, map[string]string{"message": "perjalanan driver pickup berhasil diselesaikan"})
+}
+
+// ForceFinishRitase menangani POST /armada/ritase/:id/force-finish (khusus developer).
+func (h *Handler) ForceFinishRitase(c echo.Context) error {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return response.Error(c, http.StatusBadRequest, "id ritase tidak valid")
+	}
+	var req struct {
+		Catatan string `json:"catatan"`
+	}
+	_ = c.Bind(&req)
+	username, _ := c.Get(appMiddleware.CtxUsername).(string)
+	if username == "" {
+		username = "developer"
+	}
+	if err := h.svc.ForceFinishRitase(c.Request().Context(), id, req.Catatan, username); err != nil {
+		return response.Error(c, http.StatusBadRequest, err.Error())
+	}
+	if h.bus != nil {
+		h.bus.Publish("force_refresh", "ritase_update")
+	}
+	return response.OK(c, map[string]string{"message": "ritase berhasil diselesaikan"})
+}
+
+// RegisterDeveloperRoutes memasang route tindakan khusus role developer.
+func (h *Handler) RegisterDeveloperRoutes(g *echo.Group, authMW, devMW echo.MiddlewareFunc) {
+	g.POST("/armada/pickup/:id/force-finish", h.ForceFinishDriverPickup, authMW, devMW)
+	g.POST("/armada/ritase/:id/force-finish", h.ForceFinishRitase, authMW, devMW)
+}
+
 // RegisterRoutes memasang route armada di grup yang diberikan (butuh auth).
 func (h *Handler) RegisterRoutes(g *echo.Group, authMW echo.MiddlewareFunc) {
 	g.GET("/armada/kendaraan", h.ListKendaraan, authMW)

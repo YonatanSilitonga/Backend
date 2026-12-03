@@ -152,3 +152,11 @@ func (s *Service) ListAllDriverPickupHistory(ctx context.Context, idUser int64, 
 func (s *Service) GetDriverPickupHistory(ctx context.Context, idUser int64, tanggal string) ([]DriverPickupLog, error) {
 	return s.repo.GetDriverPickupHistory(ctx, idUser, tanggal)
 }
+
+func (s *Service) ForceFinishDriverPickup(ctx context.Context, idUser int64, namaDriver, platNomor, catatan, byUsername string) error {
+	return s.repo.ForceFinishDriverPickup(ctx, idUser, namaDriver, platNomor, catatan, byUsername)
+}
+
+func (s *Service) ForceFinishRitase(ctx context.Context, idRitase int64, catatan, byUsername string) error {
+	return s.repo.ForceFinishRitase(ctx, idRitase, catatan, byUsername)
+}
