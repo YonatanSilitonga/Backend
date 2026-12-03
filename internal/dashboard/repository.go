@@ -742,14 +742,15 @@ func (r *Repository) GetAnalyticsSellers(ctx context.Context, from, to string) (
 	return items, rows.Err()
 }
 
-// GetAnalyticsImplants menghitung analitik per implant dalam periode
-// (cermin GetAnalyticsSellers; join via id_implant agar stop implant terbaca).
+// GetAnalyticsImplants menghitung analitik per implant dalam periode.
+// Kunjungan & durasi bongkar dihitung dari ritase_stop, sedangkan total AWB
+// diambil dari input_kapten agar sejalan dengan rekap muatan implant.
 func (r *Repository) GetAnalyticsImplants(ctx context.Context, from, to string) ([]ImplantAnalytics, error) {
 	from, to = defaultRange(from, to)
 
 	rows, err := r.db.Query(ctx, `
 		WITH active_ritase AS (
-			SELECT id_ritase, tanggal, status, total_awb
+			SELECT id_ritase, tanggal, status
 			FROM ritase
 			WHERE tanggal BETWEEN $1 AND $2
 			  AND LOWER(status) NOT IN ('batal', 'cancelled')
@@ -776,23 +777,48 @@ func (r *Repository) GetAnalyticsImplants(ctx context.Context, from, to string) 
 			WHERE ev.status IN ('Bongkar Muat Barang', 'Muat Barang')
 			  AND ev.id_ritase IN (SELECT id_ritase FROM active_ritase)
 			GROUP BY ev.id_ritase
+		),
+		ritase_stats AS (
+			SELECT rs.id_implant,
+			       count(DISTINCT r.id_ritase) AS kunjungan,
+			       count(DISTINCT r.id_ritase) FILTER (WHERE LOWER(r.status) IN ('selesai','completed','done')) AS ritase_selesai,
+			       COALESCE(sum(m.koli), 0) AS total_koli,
+			       COALESCE(sum(m.hv), 0) AS total_hv,
+			       COALESCE(sum(m.ecer), 0) AS total_ecer,
+			       avg(ld.dur) AS rata_bongkar
+			FROM ritase_stop rs
+			JOIN active_ritase r ON r.id_ritase = rs.id_ritase
+			LEFT JOIN loc_dur ld ON ld.id_ritase = r.id_ritase
+			LEFT JOIN muatan m ON m.id_ritase = r.id_ritase
+			WHERE rs.id_implant IS NOT NULL
+			GROUP BY rs.id_implant
+		),
+		kapten_awb AS (
+			SELECT ik.id_implant,
+			       COALESCE(SUM(ik.jumlah_awb), 0) AS total_awb
+			FROM input_kapten ik
+			WHERE (ik.created_at + interval '7 hours')::date BETWEEN $1::date AND $2::date
+			  AND COALESCE(ik.jenis_ritase, 'outgoing') = 'outgoing'
+			  AND ik.id_gudang IS NULL
+			  AND ik.id_implant IS NOT NULL
+			  AND ik.id_implant > 0
+			  AND ik.ritase_ke BETWEEN 1 AND 3
+			GROUP BY ik.id_implant
 		)
 		SELECT i.id_implant, COALESCE(i.kode_implant,''), COALESCE(i.nama_implant,''), COALESCE(i.kota,''),
 		       i.jarak_tempuh_km, i.jarak_dc_km,
-		       count(DISTINCT r.id_ritase),
-		       count(DISTINCT r.id_ritase) FILTER (WHERE LOWER(r.status) IN ('selesai','completed','done')),
-		       COALESCE(sum(r.total_awb),0),
-		       COALESCE(sum(m.koli),0),
-		       COALESCE(sum(m.hv),0),
-		       COALESCE(sum(m.ecer),0),
-		       avg(ld.dur)
+		       COALESCE(rs.kunjungan, 0),
+		       COALESCE(rs.ritase_selesai, 0),
+		       COALESCE(ka.total_awb, 0),
+		       COALESCE(rs.total_koli, 0),
+		       COALESCE(rs.total_hv, 0),
+		       COALESCE(rs.total_ecer, 0),
+		       rs.rata_bongkar
 		FROM implant i
-		JOIN ritase_stop rs ON rs.id_implant = i.id_implant
-		JOIN active_ritase r ON r.id_ritase = rs.id_ritase
-		LEFT JOIN loc_dur ld ON ld.id_ritase = r.id_ritase
-		LEFT JOIN muatan m ON m.id_ritase = r.id_ritase
-		GROUP BY i.id_implant, i.kode_implant, i.nama_implant, i.kota, i.jarak_tempuh_km, i.jarak_dc_km
-		ORDER BY count(DISTINCT r.id_ritase) DESC
+		LEFT JOIN ritase_stats rs ON rs.id_implant = i.id_implant
+		LEFT JOIN kapten_awb ka ON ka.id_implant = i.id_implant
+		WHERE rs.id_implant IS NOT NULL OR ka.id_implant IS NOT NULL
+		ORDER BY COALESCE(ka.total_awb, 0) DESC, COALESCE(rs.kunjungan, 0) DESC
 	`, from, to)
 	if err != nil {
 		return nil, err

@@ -931,29 +931,41 @@ func (h *APIHandler) AdminGetMasterOptions(c echo.Context) error {
 		iRows.Close()
 	}
 
-	// 4c. Titik penjemputan implant (host/self saja)
+	// 4c. Opsi implant + titik penjemputan (host/self atau implant yang diambil di host)
 	implantPoints := make([]map[string]interface{}, 0)
 	ipRows, _ := h.DB.Query(ctx, `
 		SELECT i.id_implant, i.nama_implant, COALESCE(i.kode_implant, ''),
-		       (i.latitude IS NOT NULL AND i.longitude IS NOT NULL) AS has_coordinate
+		       (i.latitude IS NOT NULL AND i.longitude IS NOT NULL) AS has_coordinate,
+		       COALESCE(kim.id_titik_implant, i.id_implant) AS id_titik_implant,
+		       (COALESCE(kim.id_titik_implant, i.id_implant) = i.id_implant) AS is_titik_penjemputan,
+		       COALESCE(ht.nama_implant, i.nama_implant) AS nama_titik_implant,
+		       COALESCE(ht.status = 'aktif' AND ht.latitude IS NOT NULL AND ht.longitude IS NOT NULL, FALSE) AS has_coordinate_titik
 		FROM implant i
+		LEFT JOIN LATERAL (
+			SELECT kim2.id_titik_implant
+			FROM kapten_implant_map kim2
+			JOIN kapten k ON k.id_user = kim2.id_user
+			WHERE kim2.id_implant = i.id_implant
+			  AND COALESCE(k.status, 'aktif') = 'aktif'
+			ORDER BY CASE WHEN kim2.peran = 'utama' THEN 0 ELSE 1 END, kim2.id_user
+			LIMIT 1
+		) kim ON TRUE
+		LEFT JOIN implant ht ON ht.id_implant = COALESCE(kim.id_titik_implant, i.id_implant)
 		WHERE i.status = 'aktif'
-		  AND (
-			EXISTS (SELECT 1 FROM kapten_implant_map kim
-			        WHERE COALESCE(kim.id_titik_implant, kim.id_implant) = i.id_implant)
-			OR NOT EXISTS (SELECT 1 FROM kapten_implant_map kim
-			               WHERE kim.id_implant = i.id_implant)
-		  )
 		ORDER BY i.nama_implant ASC`)
 	if ipRows != nil {
 		for ipRows.Next() {
-			var id int64
-			var nama, kode string
-			var hasCoordinate bool
-			if err := ipRows.Scan(&id, &nama, &kode, &hasCoordinate); err == nil {
+			var id, idTitik int64
+			var nama, kode, namaTitik string
+			var hasCoordinate, isTitikPenjemputan, hasCoordinateTitik bool
+			if err := ipRows.Scan(&id, &nama, &kode, &hasCoordinate, &idTitik, &isTitikPenjemputan, &namaTitik, &hasCoordinateTitik); err == nil {
 				implantPoints = append(implantPoints, map[string]interface{}{
 					"id_implant": id, "nama_implant": nama, "kode_implant": kode,
-					"has_coordinate": hasCoordinate,
+					"has_coordinate":       hasCoordinate,
+					"id_titik_implant":     idTitik,
+					"is_titik_penjemputan": isTitikPenjemputan,
+					"nama_titik_implant":   namaTitik,
+					"has_coordinate_titik": hasCoordinateTitik,
 				})
 			}
 		}
