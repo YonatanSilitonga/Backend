@@ -30,6 +30,13 @@ func (r *Repository) ForceFinishDriverPickup(ctx context.Context, idUser int64, 
 	if resolvedNama == "" {
 		return fmt.Errorf("driver pickup tidak ditemukan")
 	}
+	if resolvedIDDriver <= 0 {
+		_ = tx.QueryRow(ctx, `
+			SELECT id_driver FROM driver
+			WHERE LOWER(TRIM(nama_driver)) = LOWER(TRIM($1))
+			ORDER BY id_driver DESC LIMIT 1
+		`, resolvedNama).Scan(&resolvedIDDriver)
+	}
 
 	resolvedPlat := strings.TrimSpace(platNomor)
 	if resolvedPlat == "" && idUser > 0 {
@@ -70,6 +77,7 @@ func (r *Repository) ForceFinishDriverPickup(ctx context.Context, idUser int64, 
 		_, _ = tx.Exec(ctx, `
 			UPDATE armada_tracking
 			SET status = 'Selesai',
+			    id_ritase = NULL,
 			    nama_lokasi = 'Gudang',
 			    jumlah_koli = 0,
 			    jumlah_ecer = 0,
