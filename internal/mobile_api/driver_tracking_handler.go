@@ -62,8 +62,40 @@ func (h *APIHandler) PostTracking(c echo.Context) error {
 		return response.Error(c, http.StatusUnauthorized, "token tidak memuat id_driver yang valid")
 	}
 
-	if req.IDKendaraan == 0 {
-		req.IDKendaraan = 18 // Fallback default armada pickup
+	uid, _ := c.Get(middleware.CtxUserID).(int64)
+	userRole, _ := c.Get(middleware.CtxRole).(string)
+	if req.IDKendaraan == 0 || (userRole == "driver_pickup" && req.IDKendaraan == 18) {
+		var resolvedKendaraan int64
+		_ = h.DB.QueryRow(c.Request().Context(), `
+			SELECT k.id_kendaraan
+			FROM driver_pickup_log dpl
+			JOIN kendaraan k
+			  ON REGEXP_REPLACE(UPPER(k.plat_nomor), '[^A-Z0-9]', '', 'g') =
+			     REGEXP_REPLACE(UPPER(dpl.plat_nomor), '[^A-Z0-9]', '', 'g')
+			WHERE ((dpl.id_user = $1 AND $1 > 0)
+			   OR LOWER(TRIM(dpl.nama_driver)) = (SELECT LOWER(TRIM(nama_driver)) FROM driver WHERE id_driver = $2 LIMIT 1))
+			  AND COALESCE(TRIM(dpl.plat_nomor), '') <> ''
+			ORDER BY dpl.id_log DESC
+			LIMIT 1
+		`, uid, req.IDDriver).Scan(&resolvedKendaraan)
+		if resolvedKendaraan > 0 {
+			req.IDKendaraan = resolvedKendaraan
+		} else if req.IDKendaraan == 0 {
+			_ = h.DB.QueryRow(c.Request().Context(), `
+				SELECT id_kendaraan
+				FROM armada_tracking
+				WHERE id_driver = $1 AND id_kendaraan > 0 AND id_kendaraan <> 18
+				ORDER BY last_update DESC
+				LIMIT 1
+			`, req.IDDriver).Scan(&req.IDKendaraan)
+		}
+	}
+
+	if req.IDKendaraan == 0 && (req.Offline == nil || !*req.Offline) {
+		return response.OK(c, map[string]interface{}{
+			"skipped": true,
+			"message": "menunggu pilihan kendaraan",
+		})
 	}
 
 	// Sinyal "app berhenti" (onDestroy service) → cap kendaraan langsung OFFLINE
@@ -289,4 +321,4 @@ func (h *APIHandler) PostTracking(c echo.Context) error {
 	h.bus.Publish("force_refresh", "mobile_tracking_update")
 	return response.OK(c, "success")
 }
-
+
