@@ -1701,6 +1701,22 @@ func (r *Repository) SaveDriverPickupBarang(ctx context.Context, req DriverPicku
 		userID = nil
 	}
 	plat := strings.TrimSpace(req.PlatNomor)
+	if strings.TrimSpace(req.AsalSeller) != "" && !strings.EqualFold(strings.TrimSpace(req.AsalSeller), "Gudang") {
+		var dupCount int
+		_ = r.db.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM driver_pickup_log
+			WHERE ((id_user = $1 AND $1 IS NOT NULL) OR LOWER(TRIM(nama_driver)) = LOWER(TRIM($2)))
+			  AND LOWER(TRIM(asal_seller)) = LOWER(TRIM($3))
+			  AND jumlah_barang = $4
+			  AND high_value = $5
+			  AND status = $6
+			  AND created_at >= NOW() - INTERVAL '30 seconds'
+		`, userID, req.NamaDriver, req.AsalSeller, req.JumlahBarang, req.HighValue, status).Scan(&dupCount)
+		if dupCount > 0 {
+			return nil
+		}
+	}
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO driver_pickup_log (id_user, nama_driver, plat_nomor, tanggal, jumlah_barang, koli, ecer, high_value, status, catatan, asal_seller, foto_url, created_by, updated_at)
 		VALUES ($1, $2, $3, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::DATE, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_TIMESTAMP)
