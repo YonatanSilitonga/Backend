@@ -1702,18 +1702,21 @@ func (r *Repository) SaveDriverPickupBarang(ctx context.Context, req DriverPicku
 	}
 	plat := strings.TrimSpace(req.PlatNomor)
 	if strings.TrimSpace(req.AsalSeller) != "" && !strings.EqualFold(strings.TrimSpace(req.AsalSeller), "Gudang") {
-		var dupCount int
+		var existingID int64
 		_ = r.db.QueryRow(ctx, `
-			SELECT COUNT(*)
+			SELECT id_log
 			FROM driver_pickup_log
 			WHERE ((id_user = $1 AND $1 IS NOT NULL) OR LOWER(TRIM(nama_driver)) = LOWER(TRIM($2)))
 			  AND LOWER(TRIM(asal_seller)) = LOWER(TRIM($3))
 			  AND jumlah_barang = $4
-			  AND high_value = $5
-			  AND status = $6
-			  AND created_at >= NOW() - INTERVAL '30 seconds'
-		`, userID, req.NamaDriver, req.AsalSeller, req.JumlahBarang, req.HighValue, status).Scan(&dupCount)
-		if dupCount > 0 {
+			  AND created_at >= NOW() - INTERVAL '10 minutes'
+			ORDER BY id_log DESC
+			LIMIT 1
+		`, userID, req.NamaDriver, req.AsalSeller, req.JumlahBarang).Scan(&existingID)
+		if existingID > 0 {
+			if status == "menuju_gudang" {
+				_, _ = r.db.Exec(ctx, `UPDATE driver_pickup_log SET status = 'menuju_gudang', updated_at = CURRENT_TIMESTAMP WHERE id_log = $1`, existingID)
+			}
 			return nil
 		}
 	}
