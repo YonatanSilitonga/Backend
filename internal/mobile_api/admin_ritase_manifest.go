@@ -406,7 +406,7 @@ func (h *APIHandler) AdminGetKonfirmasiPenjemputan(c echo.Context) error {
 		       (kp.created_at + interval '7 hours')::date AS tanggal,
 		       kp.ritase_ke, COALESCE(kp.jenis_ritase, ''),
 		       COALESCE(kp.id_implant, 0),
-		       COALESCE(kp.id_seller, 0), COALESCE(s.nama_seller, ik.nama_lokasi, 'Seller'),
+		       COALESCE(kp.id_seller, 0), COALESCE(s.nama_seller, g.nama_gudang, ik.nama_lokasi, 'Seller'),
 		       COALESCE(d.nama_driver, ''),
 		       COALESCE(kp.jumlah_awb, 0),
 		       COALESCE(kp.koli_jkt + kp.koli_seg + kp.koli_btn, 0),
@@ -424,6 +424,7 @@ func (h *APIHandler) AdminGetKonfirmasiPenjemputan(c echo.Context) error {
 		LEFT JOIN ritase r ON r.id_ritase = kp.id_ritase
 		LEFT JOIN driver d ON d.id_driver = r.id_driver
 		LEFT JOIN seller s ON s.id_seller = kp.id_seller
+		LEFT JOIN gudang g ON g.id_gudang = kp.id_gudang
 		LEFT JOIN LATERAL (
 			SELECT NULLIF(TRIM(nama_lokasi), '') AS nama_lokasi
 			FROM input_kapten
@@ -452,7 +453,7 @@ func (h *APIHandler) AdminGetKonfirmasiPenjemputan(c echo.Context) error {
 	}
 	if searchParam != "" {
 		like := "%" + strings.ToLower(searchParam) + "%"
-		riwayatQuery += fmt.Sprintf(" AND (LOWER(COALESCE(s.nama_seller, ik.nama_lokasi, '')) LIKE $%d OR LOWER(COALESCE(d.nama_driver, '')) LIKE $%d OR LOWER(COALESCE(r.kode_ritase, '')) LIKE $%d)", argIdx, argIdx, argIdx)
+		riwayatQuery += fmt.Sprintf(" AND (LOWER(COALESCE(s.nama_seller, g.nama_gudang, ik.nama_lokasi, '')) LIKE $%d OR LOWER(COALESCE(d.nama_driver, '')) LIKE $%d OR LOWER(COALESCE(r.kode_ritase, '')) LIKE $%d)", argIdx, argIdx, argIdx)
 		riwayatArgs = append(riwayatArgs, like)
 		argIdx++
 	}
