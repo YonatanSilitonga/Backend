@@ -469,6 +469,7 @@ func (h *Handler) RegisterRoutes(g *echo.Group, authMW echo.MiddlewareFunc) {
 	g.GET("/armada/implan/:id/history", h.GetImplanBarangHistory, authMW)
 
 	g.POST("/armada/implant/barang", h.SaveImplanBarang, authMW)
+	g.POST("/armada/implant/manual-confirm", h.ManualConfirmImplant, authMW)
 	g.GET("/armada/implant/:id/history", h.GetImplantBarangHistory, authMW)
 
 	g.GET("/armada/pickup/drivers", h.ListDriverPickups, authMW)
