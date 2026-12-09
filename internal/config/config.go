@@ -40,7 +40,7 @@ func Load() *Config {
 		Port:               getEnv("PORT", "8080"),
 		DatabaseURL:        getEnv("DATABASE_URL", ""),
 		JWTSecret:          getEnv("JWT_SECRET", "change-me-in-production"),
-		TrackingOfflineMin:  getEnvInt("TRACKING_OFFLINE_MIN", 3),
+		TrackingOfflineMin:  getEnvInt("TRACKING_OFFLINE_MIN", 5),
 		SessionOfflineHours: getEnvInt("SESSION_OFFLINE_HOURS", 12),
 		SessionRequired:     getEnvBool("SESSION_REQUIRED", false),
 		RealtimeIntervalMs:  getEnvInt("REALTIME_INTERVAL_MS", 3000),
