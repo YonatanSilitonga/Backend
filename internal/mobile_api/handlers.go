@@ -46,13 +46,13 @@ type AppVersionResponse struct {
 // APP_VERSION_CODE, APP_VERSION_NAME, APP_DOWNLOAD_URL,
 // APP_FORCE_UPDATE ("true"/"false"), APP_RELEASE_NOTES.
 func (h *APIHandler) GetAppVersion(c echo.Context) error {
-	versionCode := 21
+	versionCode := 22
 	if v, err := strconv.Atoi(os.Getenv("APP_VERSION_CODE")); err == nil && v > 0 {
 		versionCode = v
 	}
 	versionName := os.Getenv("APP_VERSION_NAME")
 	if versionName == "" {
-		versionName = "1.3.0"
+		versionName = "1.3.1"
 	}
 	downloadURL := os.Getenv("APP_DOWNLOAD_URL")
 	if downloadURL == "" {
@@ -64,7 +64,7 @@ func (h *APIHandler) GetAppVersion(c echo.Context) error {
 	}
 	releaseNotes := os.Getenv("APP_RELEASE_NOTES")
 	if releaseNotes == "" {
-		releaseNotes = "Update v1.3.0: Mode hemat baterai GPS driver pickup (interval 3 menit, nonaktif saat standby/selesai) & perbaikan tombol sampai gudang."
+		releaseNotes = "Update v1.3.1: Mode hemat baterai GPS (Pickup: 3 menit, Gateway: 2 menit & jeda otomatis saat muat/bongkar) serta perbaikan tombol sampai gudang."
 	}
 	return c.JSON(http.StatusOK, AppVersionResponse{
 		VersionCode:  versionCode,
