@@ -450,6 +450,31 @@ func validateRunningRitaseUpdate(req UpdateRitaseRequest, cur ritaseHeaderSnapsh
 }
 
 // AdminUpdateRitase Handler untuk memperbarui data ritase dan stops
+// validateAssignableDriver memastikan ID driver valid, bukan akun kapten, dan aktif.
+func (h *APIHandler) validateAssignableDriver(ctx context.Context, idDriver int64) (string, error) {
+	var status string
+	var isKapten bool
+	err := h.DB.QueryRow(ctx, `
+		SELECT COALESCE(d.status_driver, 'on_duty'),
+		       EXISTS (
+		           SELECT 1 FROM users u
+		           WHERE LOWER(TRIM(COALESCE(u.role, ''))) = 'kapten'
+		             AND (
+		                 u.id_driver = d.id_driver
+		                 OR LOWER(TRIM(u.username)) = LOWER(TRIM(d.nama_driver))
+		             )
+		       )
+		FROM driver d
+		WHERE d.id_driver = $1`, idDriver).Scan(&status, &isKapten)
+	if err != nil {
+		return "", fmt.Errorf("Driver tidak ditemukan")
+	}
+	if isKapten {
+		return "", fmt.Errorf("Akun kapten tidak bisa ditugaskan sebagai driver")
+	}
+	return status, nil
+}
+
 func (h *APIHandler) AdminUpdateRitase(c echo.Context) error {
 	idParam := c.Param("id")
 	idRitase, err := strconv.ParseInt(idParam, 10, 64)
@@ -515,12 +540,11 @@ func (h *APIHandler) AdminUpdateRitase(c echo.Context) error {
 		_, _ = h.DB.Exec(ctx, "UPDATE armada_tracking SET id_ritase = NULL WHERE id_ritase = $1", idRitase)
 	}
 
-	// â”€â”€ Validasi status driver harus aktif (jika driver diganti) â”€â”€
+	// â”€â”€ Validasi driver harus aktif dan bukan akun kapten (jika driver diganti) â”€â”€
 	if req.IDDriver != 0 && req.IDDriver != currentIDDriver {
-		var driverStatus string
-		err := h.DB.QueryRow(ctx, "SELECT COALESCE(status_driver, 'on_duty') FROM driver WHERE id_driver = $1", req.IDDriver).Scan(&driverStatus)
+		driverStatus, err := h.validateAssignableDriver(ctx, req.IDDriver)
 		if err != nil {
-			return response.Error(c, http.StatusBadRequest, "Driver tidak ditemukan")
+			return response.Error(c, http.StatusBadRequest, err.Error())
 		}
 		if driverStatus != "on_duty" && driverStatus != "aktif" && driverStatus != "bertugas" {
 			return response.Error(c, http.StatusBadRequest, fmt.Sprintf("Driver sedang tidak aktif (status: %s). Hanya driver aktif yang bisa ditugaskan.", driverStatus))
@@ -649,11 +673,10 @@ func (h *APIHandler) AdminCreateRitase(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 	defer cancel()
 
-	// â”€â”€ Validasi status driver harus aktif â”€â”€
-	var driverStatus string
-	err := h.DB.QueryRow(ctx, "SELECT COALESCE(status_driver, 'on_duty') FROM driver WHERE id_driver = $1", req.IDDriver).Scan(&driverStatus)
+	// â”€â”€ Validasi driver harus aktif dan bukan akun kapten â”€â”€
+	driverStatus, err := h.validateAssignableDriver(ctx, req.IDDriver)
 	if err != nil {
-		return response.Error(c, http.StatusBadRequest, "Driver tidak ditemukan")
+		return response.Error(c, http.StatusBadRequest, err.Error())
 	}
 	if driverStatus != "on_duty" && driverStatus != "aktif" && driverStatus != "bertugas" {
 		return response.Error(c, http.StatusBadRequest, fmt.Sprintf("Driver sedang tidak aktif (status: %s). Hanya driver aktif yang bisa ditugaskan.", driverStatus))
@@ -861,9 +884,21 @@ func (h *APIHandler) AdminGetMasterOptions(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 	defer cancel()
 
-	// 1. Drivers (hanya aktif â€” filter nonaktif di backend)
+	// 1. Drivers (hanya aktif dan bukan akun kapten)
 	drivers := make([]map[string]interface{}, 0)
-	dRows, _ := h.DB.Query(ctx, "SELECT id_driver, nama_driver, COALESCE(jabatan, 'TRANSPORTER'), COALESCE(status_driver, 'on_duty') FROM driver WHERE LOWER(COALESCE(status_driver, 'on_duty')) != 'nonaktif' ORDER BY id_driver ASC")
+	dRows, _ := h.DB.Query(ctx, `
+		SELECT d.id_driver, d.nama_driver, COALESCE(d.jabatan, 'TRANSPORTER'), COALESCE(d.status_driver, 'on_duty')
+		FROM driver d
+		WHERE LOWER(COALESCE(d.status_driver, 'on_duty')) != 'nonaktif'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM users u
+		      WHERE LOWER(TRIM(COALESCE(u.role, ''))) = 'kapten'
+		        AND (
+		            u.id_driver = d.id_driver
+		            OR LOWER(TRIM(u.username)) = LOWER(TRIM(d.nama_driver))
+		        )
+		  )
+		ORDER BY d.id_driver ASC`)
 	if dRows != nil {
 		for dRows.Next() {
 			var id int64

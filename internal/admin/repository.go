@@ -72,7 +72,10 @@ func (r *Repository) UpdateDriver(ctx context.Context, id int64, req DriverReque
 		req.NamaDriver, req.NoHP, req.NoSIM, req.JenisSIM, req.Jabatan, tipe, req.StatusDriver, updatedBy, id,
 	)
 	if err == nil && req.StatusDriver != "" {
-		_, _ = r.db.Exec(ctx, `UPDATE users SET status=$1, updated_at=NOW(), updated_by=$2 WHERE id_driver=$3`, req.StatusDriver, updatedBy, id)
+		_, _ = r.db.Exec(ctx, `
+			UPDATE users SET status=$1, updated_at=NOW(), updated_by=$2
+			WHERE id_driver=$3 AND LOWER(TRIM(COALESCE(role, ''))) IN ('driver', 'driver_pickup')`,
+			req.StatusDriver, updatedBy, id)
 	}
 	return err
 }
@@ -80,7 +83,9 @@ func (r *Repository) UpdateDriver(ctx context.Context, id int64, req DriverReque
 func (r *Repository) DeleteDriver(ctx context.Context, id int64) error {
 	_, err := r.db.Exec(ctx, `UPDATE driver SET status_driver='nonaktif' WHERE id_driver=$1`, id)
 	if err == nil {
-		_, _ = r.db.Exec(ctx, `UPDATE users SET status='nonaktif', updated_at=NOW() WHERE id_driver=$1`, id)
+		_, _ = r.db.Exec(ctx, `
+			UPDATE users SET status='nonaktif', updated_at=NOW()
+			WHERE id_driver=$1 AND LOWER(TRIM(COALESCE(role, ''))) IN ('driver', 'driver_pickup')`, id)
 	}
 	return err
 }

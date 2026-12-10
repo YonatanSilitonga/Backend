@@ -589,11 +589,22 @@ func (h *APIHandler) AdminGenerateDailyRitase(c echo.Context) error {
 			route.IDDropPoint = 1
 		}
 
-		// Validasi status driver — skip driver nonaktif
+		// Validasi status driver — skip driver nonaktif dan akun kapten
 		var driverStatus string
-		_ = tx.QueryRow(ctx, "SELECT COALESCE(status_driver, 'on_duty') FROM driver WHERE id_driver = $1", route.IDDriver).Scan(&driverStatus)
-		if driverStatus == "nonaktif" {
-			log.Printf("⚠️ [SKIP] Driver %d nonaktif, dilewati", route.IDDriver)
+		var isKapten bool
+		_ = tx.QueryRow(ctx, `
+			SELECT COALESCE(d.status_driver, 'on_duty'),
+			       EXISTS (
+			           SELECT 1 FROM users u
+			           WHERE LOWER(TRIM(COALESCE(u.role, ''))) = 'kapten'
+			             AND (
+			                 u.id_driver = d.id_driver
+			                 OR LOWER(TRIM(u.username)) = LOWER(TRIM(d.nama_driver))
+			             )
+			       )
+			FROM driver d WHERE d.id_driver = $1`, route.IDDriver).Scan(&driverStatus, &isKapten)
+		if driverStatus == "nonaktif" || isKapten {
+			log.Printf("⚠️ [SKIP] Driver %d nonaktif/akun kapten, dilewati", route.IDDriver)
 			countSkipped++
 			continue
 		}

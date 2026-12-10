@@ -35,6 +35,14 @@ func (h *APIHandler) PostTracking(c echo.Context) error {
 		return response.Error(c, http.StatusBadRequest, "format request tidak valid: "+err.Error())
 	}
 
+	// Tracking driver hanya untuk akun driver. Akun kapten tidak boleh memicu
+	// auto-create baris driver.
+	userRole, _ := c.Get(middleware.CtxRole).(string)
+	userRole = strings.ToLower(strings.TrimSpace(userRole))
+	if userRole != "driver" && userRole != "driver_pickup" {
+		return response.Error(c, http.StatusForbidden, "akun ini tidak memiliki akses tracking driver")
+	}
+
 	// id_driver dari token JWT (authMW) dengan fallback lookup/auto-create untuk driver pickup
 	if driverID, ok := c.Get(middleware.CtxDriverID).(int64); ok && driverID > 0 {
 		req.IDDriver = driverID
@@ -63,7 +71,6 @@ func (h *APIHandler) PostTracking(c echo.Context) error {
 	}
 
 	uid, _ := c.Get(middleware.CtxUserID).(int64)
-	userRole, _ := c.Get(middleware.CtxRole).(string)
 	if req.IDKendaraan == 0 || (userRole == "driver_pickup" && req.IDKendaraan == 18) {
 		var resolvedKendaraan int64
 		_ = h.DB.QueryRow(c.Request().Context(), `
@@ -321,4 +328,3 @@ func (h *APIHandler) PostTracking(c echo.Context) error {
 	h.bus.Publish("force_refresh", "mobile_tracking_update")
 	return response.OK(c, "success")
 }
-
