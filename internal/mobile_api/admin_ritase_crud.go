@@ -68,6 +68,18 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 			TO_CHAR(r.jam_mulai, 'HH24:MI'), TO_CHAR(r.jam_selesai, 'HH24:MI'),
 			COALESCE(TO_CHAR((SELECT MIN(e.created_at) + interval '7 hours' FROM ritase_event e WHERE e.id_ritase = r.id_ritase), 'HH24:MI'), ''),
 			COALESCE(TO_CHAR((SELECT MAX(e.created_at) + interval '7 hours' FROM ritase_event e WHERE e.id_ritase = r.id_ritase AND e.status = 'Selesai'), 'HH24:MI'), ''),
+			COALESCE(TO_CHAR((
+				SELECT MAX(e.created_at) + interval '7 hours'
+				FROM ritase_event e
+				WHERE e.id_ritase = r.id_ritase
+				  AND LOWER(e.status) = 'tiba'
+				  AND (
+				    COALESCE(fst.nama_lokasi, '') = ''
+				    OR e.nama_lokasi = fst.nama_lokasi
+				    OR (e.nama_lokasi IS NOT NULL AND POSITION(LOWER(e.nama_lokasi) IN LOWER(COALESCE(fst.nama_lokasi, ''))) > 0)
+				    OR (e.nama_lokasi IS NOT NULL AND POSITION(LOWER(COALESCE(fst.nama_lokasi, '')) IN LOWER(e.nama_lokasi)) > 0)
+				  )
+			), 'HH24:MI'), ''),
 			COALESCE(m.koli, 0), COALESCE(m.ecer, 0), COALESCE(m.hv, 0),
 			COALESCE(kp.awb, 0), COALESCE(r.total_awb, 0),
 			COALESCE(gl.gateway, '') AS gateway_akhir,
@@ -109,6 +121,17 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 		) gwp ON true
 		LEFT JOIN drop_point fdp ON fdp.id_drop_point = gwp.id_drop_point
 		LEFT JOIN LATERAL (
+			SELECT COALESCE(i.nama_implant, s.nama_seller, dp.nama_drop_point, g.nama_gudang, '') AS nama_lokasi
+			FROM ritase_stop rs
+			LEFT JOIN seller s ON s.id_seller = rs.id_seller
+			LEFT JOIN implant i ON i.id_implant = rs.id_implant
+			LEFT JOIN drop_point dp ON dp.id_drop_point = rs.id_drop_point
+			LEFT JOIN gudang g ON g.id_gudang = rs.id_gudang
+			WHERE rs.id_ritase = r.id_ritase
+			ORDER BY rs.urutan DESC
+			LIMIT 1
+		) fst ON true
+		LEFT JOIN LATERAL (
 			SELECT CASE
 				WHEN POSITION('jkt' IN LOWER(COALESCE(fdp.kode_dp, ''))) > 0
 				  OR POSITION('jkt' IN LOWER(COALESCE(fdp.nama_drop_point, ''))) > 0 THEN 'JKT'
@@ -138,6 +161,7 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 		var ritaseKe int
 		var jamMulai, jamSelesai *string
 		var jamBerangkat, jamTiba *string
+		var jamTibaGateway *string
 		var totalKoli, totalEcer, totalHV, totalAWB, totalAWBRencana int
 		var gatewayAkhir, gatewayAkhirNama string
 		var hasKonfirmasi bool
@@ -145,7 +169,7 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 		var createdAt, updatedAt *string
 		var createdByName, updatedByName string
 
-		if err := rows.Scan(&idRitase, &kodeRitase, &tanggal, &idDriver, &namaDriver, &jabatanDriver, &idKendaraan, &nopol, &idDropPoint, &namaDropPoint, &ritaseKe, &status, &jenisRitase, &jamMulai, &jamSelesai, &jamBerangkat, &jamTiba, &totalKoli, &totalEcer, &totalHV, &totalAWB, &totalAWBRencana, &gatewayAkhir, &gatewayAkhirNama, &hasKonfirmasi, &koliGatewayAkhir, &ecerGatewayAkhir, &hvGatewayAkhir, &createdAt, &updatedAt, &createdByName, &updatedByName); err != nil {
+		if err := rows.Scan(&idRitase, &kodeRitase, &tanggal, &idDriver, &namaDriver, &jabatanDriver, &idKendaraan, &nopol, &idDropPoint, &namaDropPoint, &ritaseKe, &status, &jenisRitase, &jamMulai, &jamSelesai, &jamBerangkat, &jamTiba, &jamTibaGateway, &totalKoli, &totalEcer, &totalHV, &totalAWB, &totalAWBRencana, &gatewayAkhir, &gatewayAkhirNama, &hasKonfirmasi, &koliGatewayAkhir, &ecerGatewayAkhir, &hvGatewayAkhir, &createdAt, &updatedAt, &createdByName, &updatedByName); err != nil {
 			continue
 		}
 
@@ -255,6 +279,7 @@ func (h *APIHandler) AdminGetRitases(c echo.Context) error {
 			"jam_selesai":        jamSelesai,
 			"jam_berangkat":      jamBerangkat,
 			"jam_tiba":           jamTiba,
+			"jam_tiba_gateway":   jamTibaGateway,
 			"total_koli":         totalKoli,
 			"total_eceran":       totalEcer,
 			"total_high_value":   totalHV,
