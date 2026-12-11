@@ -221,10 +221,12 @@ func main() {
 	// Muatan gudang (koor gudang) — butuh JWT + role koor_gudang/admin
 	gudangH := gudang.NewHandler(db, eventBus)
 	gudangH.RegisterRoutes(v1, authMW, appMiddleware.RequireRoles("koor_gudang", "admin"))
-	gudangH.RegisterReadRoutes(v1, authMW, appMiddleware.RequireRoles("tower_control", "developer"))
+	gudangH.RegisterReadRoutes(v1, authMW, appMiddleware.RequireRoles("tower_control", "developer", "direktur", "koor_gudang"))
 
-	// Input muatan dropper (seller drop langsung ke gudang) — tower_control/developer
+	// Input muatan dropper (seller drop langsung ke gudang) — tower_control/developer.
+	// Riwayat dropper juga bisa dibaca koor_gudang (read-only).
 	dropperH := dropper.NewHandler(db)
+	dropperH.RegisterReadRoutes(v1, authMW, appMiddleware.RequireRoles("tower_control", "developer", "koor_gudang"))
 	dropperH.RegisterRoutes(v1, authMW, appMiddleware.RequireRoles("tower_control", "developer"))
 
 	// Rekap Total Muatan (implan + driver pickup + dropper) — tower_control/developer

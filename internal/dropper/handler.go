@@ -26,12 +26,17 @@ func NewHandler(db *pgxpool.Pool) *Handler {
 	return &Handler{DB: db}
 }
 
-// RegisterRoutes memasang route dropper (butuh JWT + role).
+// RegisterRoutes memasang route tulis dropper (butuh JWT + role).
 func (h *Handler) RegisterRoutes(g *echo.Group, authMW, roleMW echo.MiddlewareFunc) {
 	dg := g.Group("/dropper", authMW, roleMW)
 	dg.POST("/input", h.PostInput)
-	dg.GET("/entries", h.GetEntries)
 	dg.DELETE("/entries/:id", h.DeleteEntry)
+}
+
+// RegisterReadRoutes memasang route baca dropper (butuh JWT + role read).
+func (h *Handler) RegisterReadRoutes(g *echo.Group, authMW, roleMW echo.MiddlewareFunc) {
+	dg := g.Group("/dropper", authMW, roleMW)
+	dg.GET("/entries", h.GetEntries)
 }
 
 type InputItem struct {
