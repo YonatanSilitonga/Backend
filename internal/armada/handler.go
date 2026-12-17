@@ -477,4 +477,6 @@ func (h *Handler) RegisterRoutes(g *echo.Group, authMW echo.MiddlewareFunc) {
 	g.POST("/armada/pickup/barang", h.SaveDriverPickupBarang, authMW)
 	g.POST("/armada/pickup/batch", h.SaveDriverPickupBatch, authMW)
 	g.GET("/armada/pickup/:id/history", h.GetDriverPickupHistory, authMW)
+
+	g.PATCH("/armada/export-excel/row", h.UpdateExportExcelRow, authMW, RequireExportEditRoles())
 }
